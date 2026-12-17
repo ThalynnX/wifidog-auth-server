@@ -225,13 +225,17 @@ def users(request: Request, q: str = "", page: int = 1, size: int = 20, db: Sess
             .all()
         )
         for s in subs:
-            if s.user_id in sub_map:
-                continue
             expired = s.expire_at and s.expire_at < now
             exhausted = s.traffic_total_mb > 0 and (s.traffic_used_mb or 0) >= s.traffic_total_mb
             if expired or exhausted:
                 continue
-            sub_map[s.user_id] = s
+            current = sub_map.get(s.user_id)
+            candidate_key = (s.device_limit or 0, s.expire_at.timestamp() if s.expire_at else 9e18)
+            current_key = ((current.device_limit or 0,
+                            current.expire_at.timestamp() if current.expire_at else 9e18)
+                           if current else (-1, -1))
+            if candidate_key > current_key:
+                sub_map[s.user_id] = s
     out = []
     for u in rows:
         sub = sub_map.get(u.id)
@@ -933,7 +937,7 @@ def ip_whitelist_del(wid: int, request: Request, db: Session = Depends(get_db)):
 # ------------------------------------------------------------------ 管理员操作审计
 @router.get("/api/audits")
 def audits(request: Request, page: int = 1, size: int = 30, db: Session = Depends(get_db)):
-    adm = current_admin(request, db)
+    current_admin(request, db)
     page = max(1, page)
     size = min(100, max(1, size))
     q = db.query(AdminAudit)
