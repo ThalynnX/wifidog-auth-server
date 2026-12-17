@@ -15,6 +15,7 @@ apfree-wifidog 在 Persistent Connection Mode(WebSocket)下，会与认证服务
 import asyncio
 import json
 import logging
+import secrets
 from datetime import datetime
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -22,11 +23,12 @@ from sqlalchemy.orm import Session
 
 from ..database import SessionLocal
 from ..models import Session as PortalSession
+from .. import device_auth
 from .. import services_auth as svc
 from .. import redis_bus as ws_bus
 from ..settings_store import get_run_mode
 from .wifidog import (_ws_authorize, _ws_conn_ids, _ws_gw, _ws_pending,
-                      _ws_register, _ws_unregister)
+                      _ws_register, _ws_unregister, session_binding_error)
 
 logger = logging.getLogger("wifidog.ws")
 router = APIRouter()
@@ -133,8 +135,109 @@ def _counter_action(cid, auth_code: int, sub=None) -> dict:
     return op
 
 
+def _process_counter_client(db: Session, gid: str, c: dict, now: datetime):
+    """处理一个终端；返回 (客户端 id, 是否放行, 有效套餐)。
+
+    白名单与 HTTP counters_v2 一样可从 MAC/IP 恢复固定会话；账号票据则必须与
+    签发时的 MAC/网关一致，不能借合法 token 给另一台终端放行。
+    """
+    cid = c.get("id")
+    mac = device_auth.normalize_mac(str(c.get("mac") or ""))
+    ip = str(c.get("ip") or "").strip()
+    token = str(c.get("token") or "").strip()
+    blacklisted = bool(mac and svc.is_mac_blacklisted(db, mac))
+
+    if not token and not blacklisted:
+        if ip and svc.is_ip_whitelisted(db, ip):
+            token = svc.ip_whitelist_token(ip)
+        elif mac and svc.is_mac_whitelisted(db, mac):
+            token = f"wl-{mac.replace(':', '')}"
+
+    sess = None
+    if token:
+        sess = db.query(PortalSession).filter(
+            PortalSession.token == token).order_by(PortalSession.id.desc()).first()
+
+    allowed = False
+    sub = None
+    reason = ""
+    if blacklisted:
+        reason = "mac_blacklisted"
+    elif not svc.gateway_active(db, gid):
+        reason = "gateway_disabled"
+    elif sess is None and token.startswith("wlip-") and ip:
+        if secrets.compare_digest(token, svc.ip_whitelist_token(ip)) and svc.is_ip_whitelisted(db, ip):
+            sess = svc.create_session_by_token(db, token, user_id=0, gw_id=gid, mac=mac, ip=ip)
+        else:
+            reason = "ip_whitelist_token_mismatch"
+    elif sess is None and token.startswith("wl-") and mac and svc.is_mac_whitelisted(db, mac):
+        sess = svc.create_whitelist_session(db, gid, mac, ip)
+    elif sess is None:
+        reason = "no_session"
+
+    if sess is not None and not reason:
+        if getattr(sess, "revoked", False):
+            reason = "revoked"
+        elif svc.token_expired(sess):
+            reason = "token_expired"
+        else:
+            binding_error = session_binding_error(sess, mac, gid)
+            if binding_error:
+                reason = binding_error
+            elif sess.user_id:
+                user = db.query(svc.User).filter(svc.User.id == sess.user_id).first()
+                if user is None:
+                    reason = "user_not_found"
+                else:
+                    ok, why, sub = svc.check_access(
+                        db, user, exclude_session_id=sess.id,
+                        exclude_mac=sess.mac or mac)
+                    if not ok:
+                        reason = why or "no_active_subscription"
+            elif not svc.whitelist_session_valid(db, sess, mac or sess.mac or "",
+                                                 ip or sess.ip or ""):
+                reason = "whitelist_removed"
+            if not reason:
+                allowed = True
+
+    if allowed:
+        try:
+            incoming = int(c.get("incoming_bytes") or 0)
+            outgoing = int(c.get("outgoing_bytes") or 0)
+        except (TypeError, ValueError):
+            incoming = outgoing = 0
+        svc.update_traffic(db, sess, incoming, outgoing, sub)
+        if sub is not None and sub.status == 3:
+            allowed = False
+            reason = "traffic_exhausted"
+        else:
+            sess.status = 1
+            sess.stop_at = None
+            sess.last_update_at = now
+            sess.gw_id = gid or sess.gw_id
+            sess.ip = ip or sess.ip
+            user = db.query(svc.User).filter(svc.User.id == sess.user_id).first() if sess.user_id else None
+            svc.mark_authenticated(
+                db, sess, "login", user_id=sess.user_id,
+                phone=(user.phone if user else ""), gw_id=gid,
+                mac=mac or sess.mac or "", ip=ip or sess.ip or "", reason="counters",
+            )
+            db.commit()
+
+    if not allowed and sess is not None:
+        was_online = sess.status == 1
+        sess.status = 0
+        sess.stop_at = sess.stop_at or now
+        db.commit()
+        if was_online:
+            svc.write_log(db, "auth", "fail", user_id=sess.user_id,
+                          phone="", gw_id=gid, mac=mac or sess.mac or "",
+                          ip=ip or sess.ip or "", reason=reason or "denied")
+    return cid, allowed, sub
+
+
 def _process_counters(db: Session, data: dict) -> tuple[dict, dict]:
-    """处理网关 counters，返回 counters_response 与统计。"""
+    """处理网关 counters；单条异常只拒绝该终端，不能拖垮整批响应。"""
     now = datetime.now()
     gws = _gateways(data)
     device_id = str(data.get("device_id") or _payload(data).get("device_id") or "")
@@ -151,97 +254,22 @@ def _process_counters(db: Session, data: dict) -> tuple[dict, dict]:
                 continue
             stats["clients"] += 1
             cid = c.get("id")
-            mac = str(c.get("mac") or "").lower()
-            ip = str(c.get("ip") or "").strip()
-            token = str(c.get("token") or "").strip()
-            sess = None
-            if token:
-                sess = db.query(PortalSession).filter(
-                    PortalSession.token == token).order_by(PortalSession.id.desc()).first()
-            # 不再仅凭 MAC 反查会话：多用户共享同一 MAC/伪造 MAC 时会串号。
-            # 网关正常 counters 必须带登录 token；无 token 直接拒绝。
-
-            allowed = False
-            sub = None
-            reason = "no_session"
-            if not svc.gateway_active(db, gid or device_id):
-                reason = "gateway_disabled"
-            elif sess is not None:
-                reason = ""
-                if getattr(sess, "revoked", False):
-                    reason = "revoked"
-                elif svc.token_expired(sess):
-                    reason = "token_expired"
-                elif svc.is_mac_blacklisted(db, mac or sess.mac or ""):
-                    reason = "mac_blacklisted"
-                else:
-                    if sess.user_id:
-                        user = db.query(svc.User).filter(svc.User.id == sess.user_id).first()
-                        if user is None:
-                            # 账号已被删除：绝不能因为“查不到用户”落到白名单分支放行
-                            reason = "user_not_found"
-                        else:
-                            ok, why, sub = svc.check_access(
-                                db, user, exclude_session_id=sess.id,
-                                exclude_mac=sess.mac or mac)
-                            if not ok:
-                                reason = why or "no_active_subscription"
-                    elif not svc.whitelist_session_valid(db, sess, mac or sess.mac or "",
-                                                         ip or sess.ip or ""):
-                        # 固定 token 会话但对应白名单已被删除
-                        reason = "whitelist_removed"
-                    else:
-                        # 白名单固定 token：没有用户也可放行，但仍受 token 有效期约束
-                        sub = None
-                    if not reason:
-                        allowed = True
-
-            if allowed:
-                stats["allowed"] += 1
-                try:
-                    incoming = int(c.get("incoming_bytes") or 0)
-                    outgoing = int(c.get("outgoing_bytes") or 0)
-                except (TypeError, ValueError):
-                    incoming = outgoing = 0
-                svc.update_traffic(db, sess, incoming, outgoing, sub)
-                # update_traffic 可能把流量套餐置为耗尽
-                if sub is not None and sub.status == 3:
-                    allowed = False
-                    reason = "traffic_exhausted"
-                    stats["allowed"] -= 1
-                    stats["denied"] += 1
-                else:
-                    sess.status = 1
-                    sess.stop_at = None
-                    sess.last_update_at = now
-                    sess.gw_id = gid or sess.gw_id
-                    sess.ip = ip or sess.ip
-                    user = db.query(svc.User).filter(svc.User.id == sess.user_id).first() if sess.user_id else None
-                    svc.mark_authenticated(
-                        db, sess, "login",
-                        user_id=sess.user_id,
-                        phone=(user.phone if user else ""),
-                        gw_id=gid, mac=mac or sess.mac or "", ip=ip or sess.ip or "",
-                        reason="counters",
-                    )
-                    if sub is not None and (int(sub.speed_limit_down or 0) or int(sub.speed_limit_up or 0)):
-                        stats["qos"] += 1
-                    db.commit()
-            if not allowed:
-                stats["denied"] += 1
-                if sess is not None:
-                    was_online = sess.status == 1
-                    sess.status = 0
-                    sess.stop_at = sess.stop_at or now
-                    db.commit()
-                    if was_online:
-                        svc.write_log(
-                            db, "auth", "fail", user_id=sess.user_id,
-                            phone="", gw_id=gid, mac=mac or sess.mac or "",
-                            ip=ip or sess.ip or "", reason=reason or "denied",
-                        )
+            try:
+                cid, allowed, sub = _process_counter_client(db, gid, c, now)
+            except Exception as e:  # noqa: BLE001
+                db.rollback()
+                logger.warning("WS counters 单客户端处理失败 gw=%s id=%r: %s", gid, cid, e)
+                allowed, sub = False, None
+            stats["allowed" if allowed else "denied"] += 1
             if cid is not None:
-                ops.append(_counter_action(cid, 1 if allowed else 0, sub if allowed else None))
+                try:
+                    ops.append(_counter_action(cid, 1 if allowed else 0, sub if allowed else None))
+                except (TypeError, ValueError):
+                    # 保留网关原始 id 便于定位非法报文，但绝不授予 auth_code=1。
+                    ops.append({"id": cid, "auth_code": 0})
+            if allowed and sub is not None and (
+                    int(sub.speed_limit_down or 0) or int(sub.speed_limit_up or 0)):
+                stats["qos"] += 1
         result.append({"gw_id": gid, "auth_op": ops})
         db.commit()
 

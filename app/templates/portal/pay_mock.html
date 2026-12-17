@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111d"><title>确认模拟支付 · {{ site_name }}</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/ui.css?v=2.0.3"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111d"><title>确认模拟支付 · {{ site_name }}</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/ui.css?v={{ app_version }}"></head>
 <body class="portal-body">
 <main class="portal-wrap">
   <div class="portal-top"><div class="brand"><div class="brand-mark"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/></svg></div><div><div class="brand-name">安全收银台</div><div class="brand-sub">Sandbox Payment</div></div></div><div class="portal-status"><i class="live-dot"></i>TEST MODE</div></div>
@@ -20,7 +20,7 @@
     <div class="portal-foot">支付确认具有幂等保护<br>重复订单或重复支付会被服务端拒绝</div>
   </section>
 </main>
-<script src="/static/ui.js?v=2.0.3"></script>
+<script src="/static/ui.js?v={{ app_version }}"></script>
 <script>
 (function(){
   const btn=document.getElementById('payBtn'),msg=document.getElementById('msg'),statusBtn=document.getElementById('statusBtn');
@@ -32,10 +32,11 @@
   let finished=false,busy=false;
   const success=()=>{statusBtn.classList.remove('hide');statusBtn.onclick=()=>location.href='/portal/success?gw_id='+encodeURIComponent(get('wg_gw_id'));};
   async function recoverSession(){
-    const mac=get('wg_mac'),gwId=get('wg_gw_id');if(!mac||!gwId)return;
+    const mac=get('wg_mac'),gwId=get('wg_gw_id');if(!mac||!gwId)return false;
     say('套餐已开通，正在建立设备会话…','info');
     const r=await UI.post('/portal/api/device/auto',{mac,ip:get('wg_ip'),gw_id:gwId},{silent:true});
-    if(r.ok&&r.token)set('wg_token',r.token);
+    if(r.ok&&r.token){set('wg_token',r.token);return true;}
+    say(r.msg||'套餐已开通，但网关暂未确认放行；进入状态页可继续重试','warn');return false;
   }
   async function applyStatus(status, fromServer){
     const text=statusText[status]||'未知';
@@ -52,14 +53,14 @@
     const r=await UI.api('/portal/api/order/status?order_no='+encodeURIComponent(orderNo),{silent:true});
     if(r.ok)await applyStatus(Number(r.status),true);
   }
-  if({{ 1 if order.status == 1 else 0 }}){finished=true;success();}
+  if({{ 1 if order.status == 1 else 0 }}){finished=true;success();recoverSession();}
   document.getElementById('backBtn').onclick=()=>location.href='/portal/plans?phone='+encodeURIComponent(get('wg_phone'));
   btn.onclick=async function(){
     if(btn.dataset.busy==='1'||btn.disabled)return;
     if(!await UI.confirm({title:'确认模拟支付',text:'确认支付订单 {{ order.order_no }}？测试环境不会真实扣款。',okText:'确认支付'}))return;
     busy=true;UI.busy(btn,true,'正在确认支付…');say('正在提交支付结果并开通套餐…','info');
     const r=await UI.post('/portal/api/pay/confirm',{order_no:orderNo});
-    if(r.ok){await applyStatus(1,false);await recoverSession();say('支付成功，设备已就绪','ok');setTimeout(()=>statusBtn.click(),500);return;}
+    if(r.ok){await applyStatus(1,false);if(await recoverSession())say('支付成功，设备已就绪','ok');setTimeout(()=>statusBtn.click(),500);return;}
     UI.busy(btn,false);say(r.msg||'支付确认失败');
     if((r.msg||'').includes('已支付')){await applyStatus(1,true);}
     busy=false;
