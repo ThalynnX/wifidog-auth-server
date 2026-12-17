@@ -9,7 +9,6 @@
 - mock 确认端点仅在测试模式可用。
 """
 import base64
-import hashlib
 import json
 import logging
 import secrets

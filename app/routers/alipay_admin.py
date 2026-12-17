@@ -81,7 +81,7 @@ def query_order(oid: int, db: Session = Depends(get_db), _adm=Depends(current_ad
         order.trade_no = trade_no[:128]
     db.commit()
 
-    if status in ("TRADE_SUCCESS", "TRADE_FINISHED") and order.status == 0:
+    if status in ("TRADE_SUCCESS", "TRADE_FINISHED") and order.status in (0, 1):
         try:
             paid_fen = alipay.fen_from_yuan(node.get("total_amount"))
         except alipay.AlipayError as exc:
@@ -90,14 +90,20 @@ def query_order(oid: int, db: Session = Depends(get_db), _adm=Depends(current_ad
             svc.write_log(db, "pay", "fail", user_id=order.user_id,
                           reason=f"alipay query amount mismatch {paid_fen} != {order.amount}")
             return {"ok": False, "msg": f"支付宝金额 {paid_fen} 分与订单 {order.amount} 分不一致", "trade_status": status}
-        svc.pay_order_success(db, order, pay_type="alipay", trade_no=trade_no)
+        activated = svc.pay_order_success(db, order, pay_type="alipay", trade_no=trade_no)
+        if not activated:
+            svc.write_log(db, "pay", "fail", user_id=order.user_id,
+                          reason=f"alipay query activation failed: {order.order_no}")
+            return {"ok": False, "msg": "支付宝交易成功，但本地权益开通失败，请检查套餐/用户后重试",
+                    "trade_status": status, "activated": False}
         try:
             _event(db, "query", f"alipay:query:{trade_no or order.order_no}:{status}", order,
-                   node, "paid", "主动查单补单")
+                   node, "paid", "主动查单补单/修复权益")
             db.commit()
         except Exception:  # noqa: BLE001
             db.rollback()
-        return {"ok": True, "msg": "查单成功，订单已补单开通", "trade_status": status}
+        return {"ok": True, "msg": "查单成功，订单支付与本地权益均已确认", "trade_status": status,
+                "activated": True}
 
     if status == "TRADE_CLOSED" and order.status == 0:
         order.status = 2
@@ -161,7 +167,7 @@ def refund_order(oid: int, payload: dict = None, db: Session = Depends(get_db), 
         db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
-    return {"ok": True, "msg": "支付宝退款成功，套餐已停用", "refund_no": refund_no}
+    return {"ok": True, "msg": "支付宝退款成功；" + msg, "refund_no": refund_no}
 
 
 @router.post("/orders/{oid}/refund-query")
