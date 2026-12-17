@@ -230,6 +230,13 @@ async def oauth_callback(
     )
     resp.set_cookie(TOKEN_COOKIE, token, httponly=True, samesite="lax",
                     secure=COOKIE_SECURE, max_age=86400)
+    if mac:
+        # 保留已验证设备的票据，购买套餐后 /api/device/auto 才能自动放行
+        resp.set_cookie(
+            DEVICE_COOKIE, device_auth.issue_device_cookie(user.id, mac),
+            httponly=True, samesite="lax", secure=COOKIE_SECURE,
+            max_age=device_auth.DEVICE_COOKIE_TTL,
+        )
     return resp
 
 
