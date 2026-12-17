@@ -27,7 +27,7 @@ from ..config import (
 )
 from ..database import get_db
 from ..models import Order, PaymentEvent, Plan, SmsCode, Session as Sess, User
-from ..routers.wifidog import build_gateway_redirect, issue_token, push_client_allow
+from ..routers.wifidog import issue_token, push_client_allow
 from ..security import make_signed_token, parse_signed_token, verify_password
 from ..templates_env import templates
 
@@ -174,15 +174,21 @@ def _verify_code(db, phone: str, code: str) -> bool:
             row.used = True  # 作废
         db.commit()
         return False
-    row.used = True
+    claimed = db.query(SmsCode).filter(
+        SmsCode.id == row.id, SmsCode.used == False,  # noqa: E712
+        SmsCode.expire_at > datetime.now(),
+    ).update({"used": True}, synchronize_session=False)
     db.commit()
-    return True
+    return bool(claimed)
 
 
 # ------------------------------------------------------------------ 登录
 @router.post("/api/login")
 async def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
     phone = (data.phone or "").strip()
+    data.mac = device_auth.normalize_mac(data.mac)
+    if not data.mac:
+        return JSONResponse({"ok": False, "msg": "未获取到当前设备的 MAC，请重新连接 WiFi 后再试"})
     ip = _ip(request)
     if not ratelimit.check(f"login:ip:{ip}", LOGIN_IP_LIMIT[0], LOGIN_IP_LIMIT[1]):
         return JSONResponse({"ok": False, "msg": "尝试过于频繁，请10分钟后再试"})
@@ -222,7 +228,7 @@ async def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
                       ip=ip, mac=data.mac, reason=dev_code)
     # MAC 白名单：免套餐直接放行（例如自家设备、合作商户设备）
     if data.mac and svc.is_mac_whitelisted(db, data.mac):
-        sess = svc.active_session_for_device(db, user.id, data.mac)
+        sess = svc.active_session_for_device(db, user.id, data.mac, data.gw_id)
         token = sess.token if sess else issue_token(db, user.id, data.gw_id, data.mac)
         sess = sess or db.query(Sess).filter(Sess.token == token).first()
         sent = 0
@@ -231,7 +237,8 @@ async def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
         except Exception:  # noqa: BLE001
             logger.exception("推送 allow 失败（白名单）")
         if not sent:
-            return JSONResponse({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True})
+            return _device_json({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True},
+                                user.id, data.mac, token)
         if sess:
             sess.status = 1
             sess.stop_at = None
@@ -249,7 +256,7 @@ async def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
         return _device_json({"ok": False, "msg": reason, "need_buy": True, "phone": phone},
                             user.id, data.mac)
 
-    sess = svc.active_session_for_device(db, user.id, data.mac)
+    sess = svc.active_session_for_device(db, user.id, data.mac, data.gw_id)
     token = sess.token if sess else issue_token(db, user.id, data.gw_id, data.mac)
     sess = sess or db.query(Sess).filter(Sess.token == token).first()
     sent = 0
@@ -262,7 +269,8 @@ async def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
     except Exception:  # noqa: BLE001
         logger.exception("推送 allow 失败")
     if not sent:
-        return JSONResponse({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True})
+        return _device_json({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True},
+                            user.id, data.mac, token)
     if sess:
         sess.status = 1
         sess.stop_at = None
@@ -338,7 +346,8 @@ async def device_rebind(data: RebindIn, request: Request, db: Session = Depends(
     except Exception:  # noqa: BLE001
         logger.exception("推送 allow 失败（换设备）")
     if not sent:
-        return JSONResponse({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True})
+        return _device_json({"ok": False, "msg": "绑定已更新；网关暂未响应，可直接重试放行", "need_retry": True},
+                            user.id, effective_mac, token)
     sess = db.query(Sess).filter(Sess.token == token).first()
     if sess:
         sess.status = 1
@@ -384,7 +393,7 @@ async def device_auto(data: AutoIn, request: Request, db: Session = Depends(get_
         return JSONResponse({"ok": False, "msg": reason, "need_buy": True})
 
     ip = data.ip or _ip(request)
-    sess = svc.active_session_for_device(db, user.id, mac)
+    sess = svc.active_session_for_device(db, user.id, mac, data.gw_id)
     token = sess.token if sess else issue_token(db, user.id, data.gw_id, mac)
     sess = sess or db.query(Sess).filter(Sess.token == token).first()
     sent = 0
@@ -397,7 +406,8 @@ async def device_auto(data: AutoIn, request: Request, db: Session = Depends(get_
     except Exception:  # noqa: BLE001
         logger.exception("推送 allow 失败（自动识别）")
     if not sent:
-        return JSONResponse({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True})
+        return _device_json({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True},
+                            user.id, mac, token)
     if sess:
         sess.status = 1
         sess.stop_at = None
@@ -446,7 +456,8 @@ async def password_login(data: PwdLoginIn, request: Request, db: Session = Depen
     except Exception:  # noqa: BLE001
         logger.exception("推送 allow 失败（账号密码登录）")
     if not sent:
-        return JSONResponse({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True})
+        return _device_json({"ok": False, "msg": "网关未响应，未完成放行，请重试或联系管理员", "need_retry": True},
+                            user.id, mac, token)
     sess = db.query(Sess).filter(Sess.token == token).first()
     if sess:
         sess.status = 1
@@ -457,7 +468,7 @@ async def password_login(data: PwdLoginIn, request: Request, db: Session = Depen
                               gw_id=data.gw_id, mac=mac, ip=ip, reason="password_login")
     return _device_json({
         "ok": True,
-        "redirect": build_gateway_redirect(data.gw_address, data.gw_port, token, data.gw_id),
+        "redirect": "",
         "token": token,
     }, user.id, mac, token)
 
