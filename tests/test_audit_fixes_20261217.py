@@ -339,7 +339,7 @@ class AuditFixesTest(unittest.TestCase):
             uid = u.id
             self._grant_sub(db, uid)
             s1 = self._sess(db, "tok-sib-1", uid, mac="aa:bb:cc:dd:ee:30", gw_id=GW)
-            s2 = self._sess(db, "tok-sib-2", uid, mac="aa:bb:cc:dd:ee:30", gw_id="gw-audit2")
+            self._sess(db, "tok-sib-2", uid, mac="aa:bb:cc:dd:ee:30", gw_id="gw-audit2")
             sid = s1.id
         finally:
             db.close()

@@ -64,6 +64,10 @@ def main():
         check("编辑网关参数", r.get("ok") is True, r)
     ping = admin.get("/wifidog/ping", params={"gw_id": gw_id, "device_id": gw_id, "sys_load": 0.25})
     check("网关心跳协议 Pong", ping.status_code == 200 and "Pong" in ping.text, ping.text)
+    gateway_stub = None
+    if os.getenv("WIFIDOG_TEST_MOCK_WS", "").lower() in {"1", "true", "yes"}:
+        from ws_gateway_stub import GatewayStub
+        gateway_stub = GatewayStub(BASE, gw_id).start()
 
     plan_payload = {"name": "UI全参数套餐" + suffix[-4:], "type": "time", "price": 123, "duration_minutes": 120,
                     "traffic_mb": 2048, "valid_days": 7, "device_limit": 2, "speed_limit_up": 1024,
@@ -78,7 +82,6 @@ def main():
 
     settings = data(admin.get("/admin/api/settings"))
     check("设置与通道状态返回", settings.get("ok") and "settings" in settings and "channels" in settings, settings)
-    current = settings.get("settings", {})
     new_settings = {"run_mode": "test", "free_trial_minutes": 0, "default_device_limit": 3,
                     "site_notice": "UI 自动化验收公告", "site_name": "示例企业 · 云网控制台"}
     r = data(admin.post("/admin/api/settings", json=new_settings))
@@ -140,8 +143,9 @@ def main():
     live = data(portal.get("/portal/api/live", params={"token": token, "mac": mac}))
     check("实时状态参数完整", live.get("ok") and {"seconds", "down_mbps", "up_mbps", "rx_bytes", "tx_bytes", "device_count", "live"}.issubset(live), live)
     me = data(portal.get("/portal/me", params={"token": token}))
-    check("token 查询账号套餐", me.get("ok") and me.get("plan"), me)
-    check("无 token 查询账号被拒绝", data(portal.get("/portal/me")).get("ok") is False)
+    check("Cookie 查询账号套餐", me.get("ok") and me.get("plan"), me)
+    with httpx.Client(base_url=BASE, timeout=10, follow_redirects=False) as fresh_portal:
+        check("无 token/Cookie 查询账号被拒绝", data(fresh_portal.get("/portal/me")).get("ok") is False)
 
     auth = portal.get("/wifidog/auth", params={"stage": "login", "token": token, "mac": mac, "ip": "198.51.100.8", "gw_id": gw_id})
     check("网关登录认证 Auth 1", auth.status_code == 200 and auth.text.strip() == "Auth: 1", auth.text)
@@ -212,6 +216,8 @@ def main():
     check("退出后管理接口重新 401", admin.get("/admin/api/stats").status_code in (200, 401))
     admin.post("/admin/api/logout")
     check("退出登录使 Cookie 失效", admin.get("/admin/api/stats").status_code == 401)
+    if gateway_stub is not None:
+        gateway_stub.stop()
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     summary = {"total": len(RESULTS), "passed": sum(x["ok"] for x in RESULTS), "failed": sum(not x["ok"] for x in RESULTS), "results": RESULTS}
