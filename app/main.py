@@ -9,12 +9,13 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import models  # noqa: F401
+from . import models as orm_models
+from . import __version__ as APP_VERSION
 from .config import (
     DEBUG, DEVICE_OFFLINE_TIMEOUT, LOG_DIR, SESSION_IDLE_TIMEOUT, SITE_NAME,
 )
@@ -168,7 +169,8 @@ async def lifespan(app: FastAPI):
     t.start()
     expiry_task = asyncio.create_task(_expiry_worker(), name="wifidog-expiry-worker")
     kick_task = asyncio.create_task(_kick_worker(), name="wifidog-kick-worker")
-    logger.info("%s started (run_mode 初始值见后台设置)", SITE_NAME)
+    logger.info("%s started（ORM 表 %s 张，run_mode 初始值见后台设置）",
+                SITE_NAME, len(orm_models.Base.metadata.tables))
     yield
     kick_task.cancel()
     expiry_task.cancel()
@@ -184,7 +186,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=SITE_NAME,
     description="wifidog 认证计费服务端",
-    version="2.0.3",
+    version=APP_VERSION,
     lifespan=lifespan,
     openapi_url=None,
     # API 文档仅在 DEBUG 模式暴露，生产关闭（防接口结构泄露）
@@ -268,4 +270,5 @@ def healthz():
         db_ok = False
     finally:
         db.close()
-    return {"ok": db_ok, "service": "wifidog-auth", "db": db_ok, "redis": ws_bus.redis_ok()}
+    payload = {"ok": db_ok, "service": "wifidog-auth", "db": db_ok, "redis": ws_bus.redis_ok()}
+    return JSONResponse(payload, status_code=200 if db_ok else 503)

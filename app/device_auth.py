@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -21,8 +22,13 @@ DEVICE_COOKIE = "wd_device"
 DEVICE_COOKIE_TTL = 180 * 86400  # 半年内同一浏览器可自动识别
 
 
+_MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+
+
 def normalize_mac(mac: str) -> str:
-    return (mac or "").strip().lower()
+    """统一为冒号分隔的小写 MAC；非法输入一律视为未提供，不能进入绑定/放行。"""
+    value = (mac or "").strip().lower().replace("-", ":")
+    return value if _MAC_RE.fullmatch(value) else ""
 
 
 def mask_mac(mac: str) -> str:
