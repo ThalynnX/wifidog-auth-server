@@ -363,30 +363,41 @@ async def user_device_bind(uid: int, data: UserDeviceIn, request: Request, db: S
     if mac and not _MAC_RE.match(mac):
         return {"ok": False, "msg": "MAC 格式错误，应为 00:11:22:33:44:55"}
 
-    active = db.query(Sess).filter(Sess.user_id == uid, Sess.status == 1).all()
-    targets = [(s.mac, s.ip, s.gw_id) for s in active if s.mac]
+    all_sess = db.query(Sess).filter(Sess.user_id == uid).order_by(Sess.id.desc()).all()
+    active = [s for s in all_sess if s.status == 1]
+    old_mac = u.mac or ""
     now = datetime.now()
+    targets, seen_t = [], set()
     if data.kick:
+        # 1) 在线会话立即下线并吊销
         for s in active:
             s.status = 0
             s.stop_at = now
             s.revoked = True
+            if s.mac and s.gw_id:
+                key = (s.mac.lower(), s.gw_id, s.ip or "")
+                if key not in seen_t:
+                    seen_t.add(key)
+                    targets.append((s.mac.lower(), s.ip or "", s.gw_id))
+        # 2) 旧设备即使被 idle 清理成离线态，网关侧可能仍有放行规则：按历史会话补踢
+        for s in all_sess:
+            if s.mac and s.gw_id and (not old_mac or (s.mac or "").lower() == old_mac):
+                key = ((s.mac or "").lower(), s.gw_id, s.ip or "")
+                if key not in seen_t:
+                    seen_t.add(key)
+                    targets.append(((s.mac or "").lower(), s.ip or "", s.gw_id))
         db.commit()
 
-    old_mac = u.mac or ""
     u.mac = mac
     u.mac_updated_at = now if mac else None
     db.commit()
 
-    if data.kick:
+    if data.kick and targets:
+        # 持久化踢线队列（网关离线时由 worker 自动重试）+ 立即尝试一次
+        svc.enqueue_kick(db, targets, reason=f"user_device:{uid}", user_id=uid)
         for m, ip, gw in targets:
             try:
                 await wd.push_client_deny(m, ip, gw)
-            except Exception:  # noqa: BLE001
-                pass
-        if old_mac and not targets:
-            try:
-                await wd.push_client_deny(old_mac, "", "")
             except Exception:  # noqa: BLE001
                 pass
 
@@ -508,8 +519,9 @@ def device_save(data: DeviceIn, request: Request, db: Session = Depends(get_db))
     d.location = data.location
     d.remark = data.remark
     d.status = data.status
-    if data.secret:
-        d.secret = data.secret.strip()[:128]
+    new_secret = (data.secret or "").strip()
+    if new_secret:
+        d.secret = new_secret[:128]
     db.commit()
     if d.status == 0:
         targets = [(x.mac, x.ip, x.gw_id) for x in
@@ -743,6 +755,21 @@ async def kick(sid: int, request: Request, db: Session = Depends(get_db)):
                 msg = "已踢下线并加入黑名单，该设备将无法再上网"
             else:
                 msg = "已踢下线（该 MAC 已在黑名单中）"
+            # 同一 MAC 可能还有其它 token 的在线会话：一并吊销并加入踢线队列
+            others = db.query(Sess).filter(
+                Sess.mac == s.mac, Sess.id != s.id, Sess.status == 1
+            ).all()
+            other_targets = []
+            for x in others:
+                x.status = 0
+                x.stop_at = datetime.now()
+                x.revoked = True
+                if x.gw_id:
+                    other_targets.append((x.mac, x.ip, x.gw_id))
+            if others:
+                db.commit()
+            if other_targets:
+                svc.enqueue_kick(db, other_targets, reason=f"session_kick_block:{sid}")
         else:
             msg = "已踢下线（该会话没有 MAC，无法拉黑）"
     audit(db, request, adm, "session_kick", "session", sid, f"block={block} mac={s.mac}")
