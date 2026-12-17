@@ -74,6 +74,7 @@ def _cleanup_worker():
     time.sleep(random.uniform(0, 10))
     while True:
         time.sleep(30)
+        db = None
         try:
             db = SessionLocal()
             n = svc.cleanup_idle_sessions(db, SESSION_IDLE_TIMEOUT)
@@ -83,9 +84,19 @@ def _cleanup_worker():
             off = svc.mark_offline_devices(db, DEVICE_OFFLINE_TIMEOUT)
             if n or r.get("sessions") or r.get("orders") or off:
                 logger.info("清理完成: 超时会话=%s 过期记录=%s 设备离线=%s", n, r, off)
-            db.close()
         except Exception as e:  # noqa: BLE001
-            logger.debug("cleanup error: %s", e)
+            logger.warning("cleanup error: %s", e)
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if db is not None:
+                try:
+                    db.close()  # 异常分支也必须归还连接，避免 SQLite/PyMySQL 连接泄漏
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 async def _expiry_worker():

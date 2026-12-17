@@ -24,7 +24,8 @@ logger = logging.getLogger("wifidog.sms")
 
 
 def generate_code() -> str:
-    return f"{random.randint(1000, 9999)}"
+    # 使用密码学安全随机数，避免 Mersenne Twister 可预测导致验证码被猜中
+    return f"{secrets.randbelow(9000) + 1000}"
 
 
 def _special_url_encode(s: str) -> str:
