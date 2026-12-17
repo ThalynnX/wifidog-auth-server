@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111d"><title>网络已连接 · {{ site_name }}</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/ui.css?v=2.0.2"></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111d"><title>网络已连接 · {{ site_name }}</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/ui.css?v={{ app_version }}"></head>
 <body class="portal-body">
 <main class="portal-wrap success-wrap">
   <div class="portal-top"><div class="brand"><div class="brand-mark"><svg viewBox="0 0 24 24"><path d="M4 17a11 11 0 0 1 16 0M7 13.5a7 7 0 0 1 10 0M10.2 10.2a3 3 0 0 1 3.6 0"/><circle cx="12" cy="19" r="1"/></svg></div><div><div class="brand-name">{{ site_name }}</div><div class="brand-sub">Connection Established</div></div></div><div class="portal-status"><i class="live-dot" id="liveDot"></i><span id="liveText">CONNECTED</span></div></div>
@@ -28,27 +28,31 @@
     <div class="portal-foot">状态每 3 秒自动更新 · 数据来自网关实时上报<br>如无法上网，请返回认证页重新连接</div>
   </section>
 </main>
-<script src="/static/ui.js?v=2.0.2"></script>
+<script src="/static/ui.js?v={{ app_version }}"></script>
 <script>
 (function(){
   const $=id=>document.getElementById(id);let token={{ token|tojson }};const gwId={{ gw_id|tojson }};
   const get=k=>{try{return localStorage.getItem(k)||''}catch(e){return''}},set=(k,v)=>{try{localStorage.setItem(k,v||'')}catch(e){}};
   const userPhone={{ (user_phone or '')|tojson }};
-  if(userPhone)set('wg_phone',userPhone);
+  if(/^1\d{10}$/.test(userPhone))set('wg_phone',userPhone);
   const mac=get('wg_mac');if(token)set('wg_token',token);if(gwId)set('wg_gw_id',gwId);
   let polling=false,recovered=false;
   const say=(text,type)=>{$('msg').textContent=text||'';$('msg').className='form-msg'+(type?' '+type:'');};
+  async function recover(){
+    if(!mac||recovered)return false;
+    recovered=true;
+    const auto=await UI.post('/portal/api/device/auto',{mac,ip:get('wg_ip'),gw_id:gwId||get('wg_gw_id')},{silent:true});
+    if(auto.ok&&auto.token){token=auto.token;set('wg_token',token);return true;}
+    say(auto.msg||'网关暂未确认放行，请点击“刷新状态”重试','warn');
+    return false;
+  }
   const duration=s=>{s=Number(s)||0;const h=String(Math.floor(s/3600)).padStart(2,'0'),m=String(Math.floor(s%3600/60)).padStart(2,'0'),sec=String(s%60).padStart(2,'0');return h+':'+m+':'+sec;};
   const rate=(id,bar,value)=>{const n=Number(value)||0;$(id).innerHTML=n.toFixed(2)+'<small>Mbps</small>';$(bar).style.width=Math.min(100,n/20*100)+'%';};
   async function refresh(showError){
     if(polling)return;polling=true;
     const r=await UI.api('/portal/api/live?mac='+encodeURIComponent(mac),{silent:true});polling=false;
     if(!r.ok){
-      if(mac&&!recovered){
-        recovered=true;
-        const auto=await UI.post('/portal/api/device/auto',{mac,ip:get('wg_ip'),gw_id:gwId||get('wg_gw_id')},{silent:true});
-        if(auto.ok&&auto.token){token=auto.token;set('wg_token',token);return refresh(showError);}
-      }
+      if(await recover())return refresh(showError);
       $('liveText').textContent='SESSION LOST';$('liveDot').style.background='var(--amber)';
       rate('down','downBar',0);rate('up','upBar',0);$('duration').textContent='--:--:--';$('traffic').textContent='--';
       $('onlineTime').textContent='--:--:--';
@@ -75,7 +79,7 @@
     $('liveText').textContent=r.live?'LIVE CONNECTED':'AUTHENTICATED';$('liveDot').style.background=r.live?'var(--green)':'var(--cyan)';
     if(showError)say('状态已更新','ok');
   }
-  $('refreshBtn').onclick=async function(){if(this.dataset.busy==='1')return;UI.busy(this,true,'刷新中…');await refresh(true);UI.busy(this,false);};
+  $('refreshBtn').onclick=async function(){if(this.dataset.busy==='1')return;recovered=false;UI.busy(this,true,'刷新中…');await refresh(true);UI.busy(this,false);};
   $('plansBtn').onclick=()=>location.href='/portal/plans?phone='+encodeURIComponent(get('wg_phone'));
   $('switchAccountBtn').onclick=()=>{
     set('wg_token','');set('wg_phone','');
@@ -93,7 +97,14 @@
     continueBtn.textContent='认证已完成，可直接上网';
     continueBtn.onclick=()=>say('认证已完成。请直接打开浏览器或输入网址，无需再进入路由器管理页。','ok');
   }
-  refresh(false);setInterval(()=>refresh(false),3000);
+  (async()=>{
+    if(new URLSearchParams(location.search).get('retry')==='1'){
+      say('授权已完成，正在重试网关放行…','info');
+      if(await recover())say('设备已放行，正在读取实时状态','ok');
+    }
+    await refresh(false);
+  })();
+  setInterval(()=>refresh(false),3000);
 })();
 </script>
 </body></html>
