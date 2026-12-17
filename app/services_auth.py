@@ -4,7 +4,7 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 
 from .config import (
     DEVICE_OFFLINE_TIMEOUT, FREE_TRIAL_TRAFFIC_MB, ONLINE_WINDOW_SECONDS, PORTAL_TOKEN_EXPIRE,
@@ -341,19 +341,23 @@ def create_session(db, user: User, gw_id: str, mac: str, ip: str, token: str) ->
     sess.mac = mac
     sess.ip = ip
     sess.status = 1
+    sess.stop_at = None
     sess.last_update_at = datetime.now()
     db.commit()
     db.refresh(sess)
     return sess
 
 
-def create_whitelist_session(db, gw_id: str, mac: str, ip: str) -> Session:
+def create_whitelist_session(db, gw_id: str, mac: str, ip: str,
+                             reset_revoked: bool = False) -> Session:
     """MAC 白名单设备：以 MAC 生成固定 token 建立会话，纳入统一管理。"""
     token = f"wl-{mac.replace(':', '').replace('-', '')}"
-    return create_session_by_token(db, token, user_id=0, gw_id=gw_id, mac=mac, ip=ip)
+    return create_session_by_token(db, token, user_id=0, gw_id=gw_id, mac=mac, ip=ip,
+                                   reset_revoked=reset_revoked)
 
 
-def create_session_by_token(db, token: str, user_id: int, gw_id: str, mac: str, ip: str) -> Session:
+def create_session_by_token(db, token: str, user_id: int, gw_id: str, mac: str, ip: str,
+                            reset_revoked: bool = False) -> Session:
     sess = db.query(Session).filter(Session.token == token).first()
     if not sess:
         sess = Session(
@@ -363,8 +367,15 @@ def create_session_by_token(db, token: str, user_id: int, gw_id: str, mac: str, 
         db.add(sess)
     else:
         sess.gw_id = gw_id
+        if mac:
+            sess.mac = mac.lower()
         sess.ip = ip
         sess.status = 1
+        sess.stop_at = None
+        if reset_revoked:
+            # 白名单设备被管理员“仅踢下线”后，重新完成一次网关 login 认证即恢复；
+            # 普通 counters/gwstats 不会传 reset_revoked，不能自动撤销踢线。
+            sess.revoked = False
         sess.last_update_at = datetime.now()
     db.commit()
     db.refresh(sess)
@@ -393,9 +404,31 @@ def active_session_for_device(db, user_id: int, mac: str) -> Optional[Session]:
 
 def token_expired(sess: Session) -> bool:
     """上网 token 是否已过期（自签发起超过有效期）。白名单固定 token 永不过期。"""
-    if sess.token.startswith("wl-"):
+    # 注意：IP 白名单固定 token 的前缀是 "wlip-"，同样不能被 24h 有效期踢掉。
+    if sess.token.startswith(("wl-", "wlip-")):
         return False
     return sess.start_at and (datetime.now() - sess.start_at).total_seconds() > PORTAL_TOKEN_EXPIRE
+
+
+def whitelist_session_valid(db, sess, mac: str = "", ip: str = "") -> bool:
+    """白名单固定会话当前是否仍对应有效白名单（删白名单/网段后立即失效）。"""
+    tok = (getattr(sess, "token", "") or "")
+    if tok.startswith("wlip-"):
+        real_ip = (ip or "").strip()
+        if real_ip:
+            # 请求 IP 与 token 必须完全对应（IPv4/IPv6 都由 ip_whitelist_token 生成）
+            return is_ip_whitelisted(db, real_ip) and secrets.compare_digest(
+                tok, ip_whitelist_token(real_ip))
+        cand = tok[5:].replace("-", ".")
+        return is_ip_whitelisted(db, cand)
+    if tok.startswith("wl-"):
+        m = (mac or getattr(sess, "mac", "") or "").strip().lower()
+        if not m:
+            raw = tok[3:].replace("-", "")
+            if len(raw) == 12:
+                m = ":".join(raw[i:i + 2] for i in range(0, 12, 2))
+        return is_mac_whitelisted(db, m)
+    return False
 
 
 def close_session(db, token: str):
@@ -551,8 +584,13 @@ def cleanup_expired_records(db) -> dict:
     # 1) 超过保留期的离线会话记录
     keep = now - timedelta(days=SESSION_RECORD_RETENTION_DAYS)
     ret["sessions"] = db.query(Session).filter(
-        Session.status == 0, Session.stop_at < keep
-    ).delete()
+        Session.status == 0,
+        or_(
+            Session.stop_at < keep,
+            and_(Session.stop_at.is_(None),
+                 or_(Session.last_update_at.is_(None), Session.last_update_at < keep)),
+        ),
+    ).delete(synchronize_session=False)
     # 2) 超时未支付的订单置为已关闭
     ret["orders"] = db.query(Order).filter(
         Order.status == 0, Order.expire_at.isnot(None), Order.expire_at < now
@@ -701,10 +739,17 @@ def expire_subscriptions(db) -> dict:
         need_deny = bool(getattr(s, "revoked", False)) or token_expired(s)
         if not need_deny and s.user_id:
             user = db.query(User).filter(User.id == s.user_id).first()
-            if user:
+            if user is None:
+                # 账号已被删除但会话仍是在线态：必须断网，不能当作白名单放行。
+                need_deny = True
+            else:
                 ok, _why, _sub = check_access(
                     db, user, exclude_session_id=s.id, exclude_mac=s.mac or "")
                 need_deny = not ok
+        elif not need_deny:
+            # user_id=0 的固定 token 会话：对应白名单已被删除时立即失效。
+            if not whitelist_session_valid(db, s, s.mac or "", s.ip or ""):
+                need_deny = True
         if not need_deny:
             continue
         mac = (s.mac or "").lower()
