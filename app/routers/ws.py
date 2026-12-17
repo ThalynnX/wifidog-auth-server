@@ -175,16 +175,24 @@ def _process_counters(db: Session, data: dict) -> tuple[dict, dict]:
                 elif svc.is_mac_blacklisted(db, mac or sess.mac or ""):
                     reason = "mac_blacklisted"
                 else:
-                    user = db.query(svc.User).filter(svc.User.id == sess.user_id).first() if sess.user_id else None
-                    if user:
-                        ok, why, sub = svc.check_access(
-                            db, user, exclude_session_id=sess.id,
-                            exclude_mac=sess.mac or mac)
-                        if not ok:
-                            reason = why or "no_active_subscription"
+                    if sess.user_id:
+                        user = db.query(svc.User).filter(svc.User.id == sess.user_id).first()
+                        if user is None:
+                            # 账号已被删除：绝不能因为“查不到用户”落到白名单分支放行
+                            reason = "user_not_found"
+                        else:
+                            ok, why, sub = svc.check_access(
+                                db, user, exclude_session_id=sess.id,
+                                exclude_mac=sess.mac or mac)
+                            if not ok:
+                                reason = why or "no_active_subscription"
+                    elif not svc.whitelist_session_valid(db, sess, mac or sess.mac or "",
+                                                         ip or sess.ip or ""):
+                        # 固定 token 会话但对应白名单已被删除
+                        reason = "whitelist_removed"
                     else:
                         # 白名单固定 token：没有用户也可放行，但仍受 token 有效期约束
-                        ok, _why, sub = True, "", None
+                        sub = None
                     if not reason:
                         allowed = True
 
