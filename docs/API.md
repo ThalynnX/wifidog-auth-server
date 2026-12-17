@@ -1,6 +1,6 @@
 # 接口文档（网关协议 / 用户端 / 管理端）
 
-> 适用版本：v1.1.2（FastAPI 生产版）
+> 适用版本：v2.0.5（FastAPI 生产版）
 > 服务端基地址：`$BASE`，例如 `https://portal.example.com`
 > 所有示例中的域名、IP、端口均为占位符，请替换为自己的部署值。
 
@@ -24,7 +24,7 @@
 | `gw_id` | 网关唯一 ID，`^[A-Za-z0-9_.-]{1,64}$` |
 | `gw_address` | 网关内网 IP，如 `192.168.6.1` |
 | `gw_port` | 网关 auth 端口，如 `2060`（apfree 默认） |
-| `mac` | 终端 MAC，大小写不敏感，服务端统一转小写 |
+| `mac` | 终端 MAC，支持冒号/横线分隔，统一为冒号分隔小写；非法格式拒绝 |
 | `ip` | 终端内网 IP |
 | `url` | 用户原始访问地址（登录后跳回用） |
 | `token` | 登录成功后签发的上网令牌（24 小时） |
@@ -73,7 +73,7 @@ GET /wifidog/login?gw_id=shop01&gw_address=192.168.6.1&gw_port=2060&mac=AA:BB:CC
 
 1. 黑名单 MAC → 拒绝（并踢线）；
 2. IP/MAC 白名单 → 放行，不扣套餐；
-3. token 无效/过期 → 拒绝；
+3. token 无效/过期/撤销，或上报 MAC、gw_id 与签发绑定不一致 → 拒绝；
 4. 用户被禁用 → 拒绝；
 5. 无有效套餐、套餐过期、流量耗尽、设备数超限 → 拒绝；
 6. 以上都通过 → 放行，并累计流量、刷新会话。
@@ -123,7 +123,7 @@ POST /portal/api/send_code
 → {"ok": true, "msg": "验证码已发送", "dev_code": "1989"}
 ```
 
-- `dev_code` **仅测试模式**返回，正式模式为空；
+- `dev_code` 仅在测试模式或未配置短信通道的本地显示模式返回，生产正式短信通道下为空；
 - 限制：同一手机号每日 20 条，同一 IP 每小时 10 条。
 
 ### 2.2 验证码登录
@@ -139,14 +139,12 @@ POST /portal/api/login
   "mac": "AA:BB:CC:DD:EE:01",
   "url": "http://example.com/"
 }
-→ {"ok": true,
-   "redirect": "http://192.168.6.1:2060/wifidog/auth?token=<TOKEN>",
-   "token": "<TOKEN>"}
+→ {"ok": true, "redirect": "", "token": "<TOKEN>"}
 ```
 
-- 验证码 5 分钟有效，**输错 5 次作废**；
+- 验证码 5 分钟有效，**输错 5 次作废**，成功校验采用原子一次消费；
 - 登录限流：每 IP 10 分钟 30 次，每手机号 10 次；
-- 客户端拿到 `redirect` 后引导浏览器访问，网关即完成放行。
+- 云模式由服务端直接向目标网关 WebSocket 下发 `allow`，`redirect` 为空；网关暂不可达时返回 `need_retry=true`，并保存 HttpOnly 设备票据供 `/portal/api/device/auto` 重试。
 
 ### 2.3 账号密码登录
 
@@ -160,8 +158,8 @@ POST /portal/api/password_login
 
 ```
 POST /portal/api/device/rebind
-{"token": "<TOKEN>", "mac": "AA:BB:CC:DD:EE:02"}
-→ {"ok": true, "msg": "换绑成功"}
+{"change_token": "<服务端返回的换绑票据>", "mac": "AA:BB:CC:DD:EE:02", "gw_id": "shop01", "ip": "192.168.6.101"}
+→ {"ok": true, "msg": "换绑成功", "token": "<TOKEN>"}
 ```
 
 - 有次数限制（防止账号共享），超限返回 `ok=false`。
@@ -170,16 +168,19 @@ POST /portal/api/device/rebind
 
 ```
 POST /portal/api/device/auto
-{"token": "<TOKEN>", "mac": "..."}
+Cookie: wd_device=<HttpOnly 设备票据>
+{"mac": "AA:BB:CC:DD:EE:02", "gw_id": "shop01", "ip": "192.168.6.101"}
+→ {"ok": true, "token": "<TOKEN>"}
 ```
 
-首次登录自动绑定当前设备，无需用户操作。
+凭短信/OAuth 验证后签发的设备票据恢复会话；MAC 和网关必须与票据及当前认证一致，不能仅凭 token 换绑。
 
 ### 2.6 查询我的状态
 
 ```
-GET /portal/me?token=<TOKEN>
-→ {"ok": true, "phone": "138...", "nickname": "", "plan": "包月套餐",
+GET /portal/me
+Cookie: wd_session=<TOKEN>
+→ {"ok": true, "phone": "138****...", "nickname": "", "plan": "包月套餐",
    "expire_at": "2026-12-21 13:17", "traffic_left_mb": 97.3, "online_devices": 1}
 ```
 
@@ -187,7 +188,8 @@ GET /portal/me?token=<TOKEN>
 
 ```
 GET /portal/plans        → HTML 自助购买页
-GET /portal/api/live?token=<TOKEN>&mac=...
+GET /portal/api/live?mac=...
+Cookie: wd_session=<上网 token>  # 或使用有效 wd_device 设备票据
 → {"ok": true, "live": true, ...}     实时状态轮询（页面自动刷新用）
 ```
 
@@ -269,12 +271,15 @@ POST /admin/api/users/12/delete
 ```
 
 删除会清理订阅、会话和验证码，**保留订单**用于财务审计；`confirm` 必须等于手机号/用户名/用户 ID。有生效套餐时需 `force=true`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
 | GET/POST | `/admin/api/devices` | 网关列表 / 新增 |
 | DELETE | `/admin/api/devices/{did}` | 删除网关 |
 | GET/POST | `/admin/api/plans` | 套餐列表 / 新增或修改 |
 | DELETE | `/admin/api/plans/{pid}` | 删除套餐 |
 | GET | `/admin/api/orders?page=&size=&status=` | 订单列表 |
-| POST | `/admin/api/orders/{oid}/refund` | 标记退款 |
+| POST | `/admin/api/orders/{oid}/refund` | 支付宝自动原路退款；其它渠道确认已退款后登记并回算权益 |
 | GET | `/admin/api/sessions` | 在线会话 |
 | POST | `/admin/api/sessions/{sid}/kick` | 踢下线 |
 | GET/POST | `/admin/api/blacklist` | MAC 黑名单 |
@@ -312,8 +317,8 @@ POST /admin/api/users/12/delete
 | 发码限制 | 20 条/号/日、10 条/IP/时 | `WIFIDOG_SMS_*_LIMIT` |
 | 登录限制 | 30 次/IP/10 分钟、10 次/号/10 分钟 | 代码常量 |
 | 管理员登录 | 失败 5 次锁 IP 10 分钟 | 代码常量 |
-| 会话判离线 | 600 秒无上报 | `WIFIDOG_SESSION_IDLE_TIMEOUT` |
-| 网关判离线 | 180 秒无 ping | `WIFIDOG_DEVICE_OFFLINE_TIMEOUT` |
+| 会话判离线 | 900 秒无上报 | `WIFIDOG_SESSION_IDLE_TIMEOUT` |
+| 网关判离线 | 120 秒无 ping/WS 心跳 | `WIFIDOG_DEVICE_OFFLINE_TIMEOUT` |
 | `gw_id` 格式 | `^[A-Za-z0-9_.-]{1,64}$` | — |
 | 金额单位 | **分**（integer） | — |
 

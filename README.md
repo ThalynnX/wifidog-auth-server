@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688)](https://fastapi.tiangolo.com/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v2.0.3-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.0.5-orange)](CHANGELOG.md)
 
 </div>
 
@@ -69,7 +69,7 @@
 - 标准 **WiFiDog 协议**：`ping / login / portal / message / auth(login, counters, logout) / gwstats`
 - 兼容 **apfree-wifidog 的 `counters_v2` 批量上报协议**（v1.1.2 起）
 - 登录方式：**手机号 + 短信验证码**、**用户名 + 密码**
-- 登录成功后签发 **24 小时上网 token**，浏览器跳转网关 `auth` 接口完成放行
+- 登录成功后签发 **24 小时上网 token**，服务端直接通过网关 WebSocket 下发放行指令；失败时保留设备票据供重试
 - 支持 **免认证 IP 白名单**（如收银机、打印机、有线办公网段）与 **免认证 MAC 白名单**
 - 支持 **强制断网 MAC 黑名单**，优先级最高，可覆盖有效套餐并立即踢线
 - 门户页面自适应手机端，支持站点名称、公告自定义
@@ -110,7 +110,7 @@
 
 - 单文件 SQLite（WAL 模式）开箱即用，也可切换 MySQL/MariaDB
 - 启动时**自动建表与轻量迁移**，升级不需手工改表
-- 仓库提供 [`docs/schema.sql`](docs/schema.sql) 纯结构 DDL（15 张表，不含任何业务数据），生产库 `data/*.db` 不入库
+- 仓库提供 [`docs/schema.sql`](docs/schema.sql) 纯结构 DDL（18 张表，不含任何业务数据），生产库 `data/*.db` 不入库
 - 管理端 JWT + HttpOnly Cookie，支持 `x-admin-token` 头调用
 - 防爆破：验证码 5 次错误作废；登录按 IP/手机号限流；管理员失败 5 次锁 IP 10 分钟
 - 短信与支付密钥只从 `.env` 读取，不落数据库
@@ -531,7 +531,14 @@ ClientTimeout 10
 | 认证日志 | 登录、认证、计费、踢线、失败原因 |
 | 系统设置 | 运行模式、站点名称、公告、免费时长、设备数、修改密码 |
 
-### v2.0.3 用户与设备控制（当前）
+### v2.0.5 跨模块协调与引用一致性（当前源码）
+
+- 上网票据绑定 MAC 与网关，HTTP/WS 放行语义统一，非法 WS 单条报文不再拖垮整批。
+- 登录、换绑、支付后的失败重试统一恢复设备票据；OAuth 绑定和查单补开真实落库。
+- 续费退款按剩余订单重算权益；静态资源版本、构建版本和数据库 DDL 与应用模型同源。
+- 当前 33 项单元与协调回归、71 项接口、99 项弹窗数据库、66 项浏览器验收全部通过；网关指令使用显式模拟器，真实路由器、短信和支付仍需目标环境联调。
+
+### v2.0.3 用户与设备控制
 
 - 每个用户拥有独立的 30 天换绑额度，默认 3 次，后台可按用户 `+1` / `-1`、直接设置上限或重置已用次数。
 - 后台新增「用户控制」面板：查看绑定 MAC、上次绑定时间、在线会话，支持解绑/改绑设备、踢下线、禁用/恢复、删除用户。
@@ -546,7 +553,7 @@ ClientTimeout 10
 - 新增 Redis Pub/Sub WS 总线，后台统计、设备在线和门户状态在多 worker 下保持一致。
 - 后台 9 个页面、门户套餐/成功页/模拟支付页按 3–5 秒同步，动态页面与 API 禁止缓存。
 - 网关统计密钥改为 `WIFIDOG_GWSTATS_KEY` 环境变量，仓库不保存真实密钥。
-- 新增 `docs/schema.sql` 与 `docs/DATABASE.md`：15 张表结构可直接审计，空库可手工初始化；生产库本身不入库。
+- 新增 `docs/schema.sql` 与 `docs/DATABASE.md`：15 张表结构可直接审计，空库可手工初始化；生产库本身不入库。（v2.0.5 起已扩充为 18 张表。）
 
 ### v2.0.1 安全回跳修复
 
@@ -577,7 +584,7 @@ wifidog-auth-server/
 │   ├── main.py              # FastAPI 入口、启动建表与种子数据、定时巡检
 │   ├── config.py            # 环境变量与默认值
 │   ├── database.py          # SQLAlchemy 引擎/会话（SQLite WAL / MySQL）
-│   ├── models.py            # 15 张数据表
+│   ├── models.py            # 18 张数据表
 │   ├── security.py          # 密码哈希、JWT 签发校验
 │   ├── services_auth.py     # 认证核心：套餐校验、放行/拒绝判定
 │   ├── device_auth.py       # 设备绑定、换绑、设备数限制
@@ -600,7 +607,7 @@ wifidog-auth-server/
 │   └── nginx_wifidog.conf   # Nginx 站点模板
 ├── docs/
 │   ├── DEPLOYMENT.md        # 从 0 部署（命令级）
-│   ├── DATABASE.md          # 15 张表结构与初始化说明
+│   ├── DATABASE.md          # 18 张表结构与初始化说明
 │   ├── schema.sql           # SQLite 纯结构 DDL（无数据）
 │   ├── ROUTER_SETUP.md      # 路由器型号/模式/设置/排障
 │   ├── ARCHITECTURE.md      # 架构与数据模型
@@ -676,9 +683,11 @@ tar czf /backup/wifidog-conf-$(date +%F).tar.gz /opt/wifidog/.env
 
 ## 15. 下载与版本
 
-### 当前版本：v2.0.3（用户与设备控制）
+### 当前源码：v2.0.5（跨模块协调与引用一致性）
 
-本次更新：新增用户级 30 天换绑额度（默认 3 次，可按用户增减/设置/重置）；后台用户控制面板支持查看绑定设备与在线会话、解绑/改绑、踢下线、禁用/恢复和删除用户；删除用户保留订单用于审计；旧库自动迁移两个新字段。
+本次更新：统一 HTTP/WS 会话绑定与白名单恢复；修复多网关推送误判、OAuth 绑定、查单补开、失败重试与续费退款权益回算；应用/页面/构建版本同源；数据库 DDL 与 18 张模型表逐字段一致。当前 33 项单元与协调回归、71 项接口、99 项弹窗数据库、66 项浏览器验收全部通过。
+
+> 下列下载资产属于最新已发布的 v2.0.3 Release；v2.0.5 当前为 `main` 分支源码，未把旧版二进制冒充新包。
 
 最新 Release：[v2.0.3 下载与更新说明](https://github.com/ThalynnX/wifidog-auth-server/releases/tag/v2.0.3)
 

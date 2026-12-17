@@ -6,8 +6,8 @@
 
 生产库包含用户手机号、MAC、订单、支付记录、管理员配置等真实数据，属于敏感数据，不能进入公开仓库。仓库只提供：
 
-- `app/models.py`：结构源头，15 张表的 SQLAlchemy 定义
-- `docs/schema.sql`：从生产库导出的纯 SQLite DDL，只有建表/索引，没有任何 `INSERT` 数据
+- `app/models.py`：结构源头，18 张表的 SQLAlchemy 定义
+- `docs/schema.sql`：由当前模型生成的纯 SQLite DDL，只有建表/索引，没有任何 `INSERT` 数据
 - `app/database.py`：启动建表与轻量迁移逻辑
 
 `data/*.db`、日志和 `.env` 都已在 `.gitignore` 中忽略。
@@ -37,7 +37,7 @@ sqlite3 data/wifidog.db < docs/schema.sql
 
 把 `WIFIDOG_DB_URL` 改为 MySQL 连接串后，应用同样会自动建表。`docs/schema.sql` 是 SQLite 方言，不能直接用于 MySQL；MySQL 以 `app/models.py` 自动建表为准。
 
-## 15 张表
+## 18 张表
 
 | 表 | 用途 | 关键字段 |
 |---|---|---|
@@ -56,6 +56,9 @@ sqlite3 data/wifidog.db < docs/schema.sql
 | `mac_blacklist` | MAC 强制断网黑名单 | `mac`、`note` |
 | `alipay_oauth_states` | 支付宝 OAuth 一次性 state | `state`、`payload`、`used`、`expire_at` |
 | `payment_events` | 支付回调/查单/退款幂等审计 | `channel`、`event_key`、`order_no`、`payload_hash`、`status` |
+| `subscription_orders` | 每笔订单开通时的订阅权益快照，续费退款据此回算 | `order_id`、`subscription_id`、`granted_until`、`granted_traffic_mb` |
+| `kick_tasks` | 离线或推送失败后的踢线重试任务 | `session_id`、`mac`、`gw_id`、`status`、`next_retry_at` |
+| `admin_audits` | 管理员操作审计 | `admin_id`、`action`、`target_type`、`target_id`、`detail` |
 
 ## 升级与备份
 

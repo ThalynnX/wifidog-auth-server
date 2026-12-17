@@ -52,16 +52,16 @@ SQLAlchemy 2.x
      ├─ 命中 IP/MAC 白名单 → 302 回 http://gw:port/wifidog/auth?token=wl...
      └─ 否则渲染登录页
 4. 用户提交手机号+验证码 → POST /portal/api/login
-     ├─ 校验验证码（5 分钟、5 次上限）
+     ├─ 校验验证码（5 分钟、5 次上限、原子一次消费）
      ├─ 查/建用户，校验状态、设备绑定
-     ├─ 签 JWT（含 phone/mac/gw_id/过期时间）
-     └─ 返回 redirect=http://gw:port/wifidog/auth?token=<JWT>
-5. 浏览器访问 redirect → 网关请求 /wifidog/auth?stage=login
-     ├─ 校验 token 签名/过期/IP/MAC
+     ├─ 创建随机上网 token，并绑定 user/mac/gw_id/签发时间
+     └─ 服务端经目标网关 WS 下发 allow，保存设备票据供失败重试
+5. 网关 counters / counters_v2 上报
+     ├─ 校验 token 存在、未撤销/过期，且 MAC/gw_id 与签发绑定一致
      ├─ 判定套餐（有效、未过期、流量未耗尽、设备数未超）
-     ├─ 写 session，返回 Auth: 1
-     └─ 任意一条不满足，返回 Auth: 0（并写 auth_logs）
-6. 网关放行；每 CheckInterval 上报 stage=counters
+     ├─ 刷新 session，返回 Auth: 1 / auth_code=1
+     └─ 任意一条不满足，返回拒绝（需要时写 auth_logs）
+6. 网关放行；每 CheckInterval 上报 counters
      ├─ 累计 incoming/outgoing（字节）
      ├─ 校验套餐余量/到期时间
      └─ 返回 Auth: 1 继续 / Auth: 0 踢线
@@ -83,7 +83,7 @@ SQLAlchemy 2.x
 
 ## 3. 数据模型
 
-共 14 张表（`app/models.py`）：
+共 18 张表（`app/models.py`，完整字段见 `docs/schema.sql`）：
 
 | 表 | 作用 | 关键字段 |
 |---|---|---|
@@ -92,14 +92,19 @@ SQLAlchemy 2.x
 | `plans` | 套餐 | `type`(free/time/flow/period)、`price`(分)、`duration_minutes`、`traffic_mb`、`valid_days`、`speed_limit_*`、`device_limit` |
 | `orders` | 订单 | `order_no`、`user_id`、`plan_id`、`amount`、`status`(0待付/1已付/2关闭/3退款)、`pay_type`、`trade_no` |
 | `subscriptions` | 套餐订阅 | 用户+套餐、生效/到期、剩余流量、状态 |
-| `sessions` | 在线会话 | `user_id`、`mac`、`ip`、`gw_id`、`token`、`started_at`、`last_seen_at`、`incoming/outgoing` |
-| `sms_codes` | 验证码 | `phone`、`code`、`expires_at`、`attempts`、`used` |
+| `sessions` | 在线会话 | `user_id`、`mac`、`ip`、`gw_id`、`token`、`start_at`、`last_update_at`、`revoked` |
+| `sms_codes` | 验证码 | `phone`、`code`、`expire_at`、`attempts`、`used` |
 | `auth_logs` | 认证日志 | `user_id`、`mac`、`ip`、`gw_id`、`action`、`result`、`reason` |
 | `admins` | 管理员 | `username`、`password_hash` |
 | `settings` | 系统设置 | `key`、`value`（`run_mode`、`site_name`、`free_trial_minutes` 等） |
-| `mac_whitelist` | 免认证 MAC | `mac`、`remark` |
-| `mac_blacklist` | 强制断网 MAC | `mac`、`reason` |
-| `ip_whitelist` | 免认证 IP | `ip` / 网段、`remark` |
+| `mac_whitelist` | 免认证 MAC | `mac`、`note`、`status` |
+| `mac_blacklist` | 强制断网 MAC | `mac`、`note` |
+| `ip_whitelist` | 免认证 IP/CIDR | `cidr`、`note`、`status` |
+| `alipay_oauth_states` | 支付宝授权一次性 state | `state`、`payload`、`used`、`expire_at` |
+| `payment_events` | 支付事件幂等与审计 | `channel`、`event_key`、`order_no`、`status` |
+| `subscription_orders` | 每笔订单权益快照 | `order_id`、`subscription_id`、`granted_until`、`granted_traffic_mb` |
+| `kick_tasks` | 踢线重试 | `session_id`、`mac`、`gw_id`、`status`、`next_retry_at` |
+| `admin_audits` | 管理员操作审计 | `admin_id`、`action`、`target_type`、`detail` |
 
 设计要点：
 
@@ -148,11 +153,11 @@ SQLAlchemy 2.x
 
 ## 6. 实时与长连接
 
-- `realtime.py` 维护内存中的在线状态与广播；
-- 门户页面通过 `GET /portal/api/live` 轮询刷新（不需要长连接，兼容性最好）；
+- `realtime.py` 与 `redis_bus.py` 维护在线状态和跨进程指令总线；
+- 门户页面通过 `GET /portal/api/live` 轮询刷新（不需要浏览器长连接，兼容性最好）；
 - apfree-wifidogx 走 `WS /ws/wifidogx`：心跳保活 + 服务端下发指令；
-- 多 worker 时，内存中的实时状态**不跨进程共享**，后台页面以数据库 `sessions` 为准；
-- 需要跨进程/跨机共享限流与实时态时，接 Redis（可选依赖）。
+- 多 worker/多机部署必须启用 Redis；推送只按目标网关的有效连接计数，不用全局在线数替代；
+- 后台页面以数据库 `sessions` 为准，离线判定时统一使用最近上报窗口。
 
 ---
 
@@ -161,7 +166,7 @@ SQLAlchemy 2.x
 | 面 | 措施 |
 |---|---|
 | 密码 | `passlib + bcrypt` 哈希，永不存明文 |
-| 令牌 | JWT（HS256），含 `exp`、`sub`、`mac`、`gw_id`；密钥 `WIFIDOG_SECRET` |
+| 上网令牌 | 随机 token 落库，绑定 `user/mac/gw_id`、签发时间与撤销状态；签名 Cookie 另行使用 `WIFIDOG_SECRET` |
 | 管理端 | HttpOnly Cookie + 可选 `x-admin-token`；失败 5 次锁 IP |
 | 用户端 | 验证码一次有效 + 5 次错误作废；发码/登录/下单多维限流 |
 | 支付 | 支付宝 RSA2 验签、微信 APIv3 AES-GCM 解密；金额与订单双向核对；回调幂等 |
@@ -191,7 +196,7 @@ SQLAlchemy 2.x
 ## 9. 已知限制
 
 - SQLite 单写者：高并发写入（大量 counters 同时上报）时建议 MySQL；
-- 内存限流按进程隔离：`WIFIDOG_WORKERS>1` 时实际限流阈值会放大，建议 1~2 或接 Redis；
+- 内存限流只在单进程兜底；多 worker/多机必须配置 Redis，否则各进程独立计数且跨进程 WS 指令不可用；
 - 原版 wifidog 不支持 HTTPS/WS，需服务端额外暴露 80 端口路径；
 - `counters_v2` 仅 apfree-wifidog 支持，标准 wifidog 用 `counters`；
 - 本项目不做上网行为审计/内容过滤，如需合规审计请在网关侧另接。
