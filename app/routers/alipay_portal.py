@@ -24,7 +24,7 @@ from app import device_auth
 from .. import alipay, netutil, services_auth as svc
 from ..config import ALIPAY_APPID, ALIPAY_SELLER_ID, COOKIE_SECURE
 from ..database import get_db
-from ..models import AlipayOAuthState, Order, PaymentEvent, User, Session as Sess
+from ..models import AlipayOAuthState, PaymentEvent, User, Session as Sess
 from .wifidog import issue_token, push_client_allow
 
 logger = logging.getLogger("wifidog.alipay")
@@ -71,14 +71,17 @@ def oauth_start(
         return _html("支付宝登录未配置", "管理员尚未配置支付宝 APPID、应用私钥、平台公钥或授权回调地址。", 503)
     if gw_id and not svc.gateway_active(db, gw_id):
         return _html("网关不可用", "网关未登记或已停用，请联系管理员。", 403)
-    if mac and svc.is_mac_blacklisted(db, mac):
+    mac = device_auth.normalize_mac(mac)
+    if not mac:
+        return _html("设备信息缺失", "未获取到合法 MAC，请重新连接 WiFi 后再试。")
+    if svc.is_mac_blacklisted(db, mac):
         return _html("设备已禁用", "该设备已被管理员禁止上网。", 403)
     # 顺手清理过期 state，避免表无限增长
     db.query(AlipayOAuthState).filter(AlipayOAuthState.expire_at < datetime.now()).delete()
     db.commit()
     state = secrets.token_urlsafe(32)
     payload = json.dumps({
-        "gw_id": gw_id, "mac": (mac or "").lower(), "ip": ip or _ip(request),
+        "gw_id": gw_id, "mac": mac, "ip": ip or _ip(request),
         "phone": (phone or "").strip(), "url": url,
     }, ensure_ascii=False)
     db.add(AlipayOAuthState(
@@ -104,17 +107,22 @@ async def oauth_callback(
     auth_code = (auth_code or "").strip()
     if not state or not auth_code:
         return _html("授权参数缺失", "支付宝没有返回 state 或 auth_code，请重新发起登录。")
-    row = db.query(AlipayOAuthState).filter(AlipayOAuthState.state == state).first()
-    if not row or row.used or row.expire_at < datetime.now():
-        return _html("授权已失效", "本次授权已使用或超过 10 分钟，请返回登录页重新发起。")
-    row.used = True
+    now = datetime.now()
+    claimed = db.query(AlipayOAuthState).filter(
+        AlipayOAuthState.state == state,
+        AlipayOAuthState.used == False,  # noqa: E712
+        AlipayOAuthState.expire_at >= now,
+    ).update({"used": True}, synchronize_session=False)
     db.commit()
+    if not claimed:
+        return _html("授权已失效", "本次授权已使用或超过 10 分钟，请返回登录页重新发起。")
+    row = db.query(AlipayOAuthState).filter(AlipayOAuthState.state == state).first()
     try:
         payload = json.loads(row.payload or "{}")
     except ValueError:
         payload = {}
     gw_id = str(payload.get("gw_id") or "")
-    mac = str(payload.get("mac") or "").lower()
+    mac = device_auth.normalize_mac(str(payload.get("mac") or ""))
     ip = str(payload.get("ip") or _ip(request))
     input_phone = str(payload.get("phone") or "").strip()
 
@@ -155,6 +163,15 @@ async def oauth_callback(
             db.add(user)
             db.commit()
             db.refresh(user)
+        else:
+            # 通过已验证手机号找到既有账号时，也必须真正持久化支付宝绑定。
+            user.alipay_user_id = alipay_uid
+            user.alipay_nickname = nickname
+            user.alipay_avatar = avatar
+            user.alipay_bound_at = datetime.now()
+            user.nickname = user.nickname or nickname
+            user.avatar = user.avatar or avatar
+            db.commit()
     else:
         if input_phone and _valid_phone(input_phone):
             if user.phone and user.phone != input_phone:

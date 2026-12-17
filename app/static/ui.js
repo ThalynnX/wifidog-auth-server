@@ -1,4 +1,4 @@
-/* WiFidog Unified Console helpers · v2.0.3 */
+/* WiFidog Unified Console helpers · v2.0.5 */
 (function () {
   'use strict';
 
