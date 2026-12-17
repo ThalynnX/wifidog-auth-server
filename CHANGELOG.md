@@ -1,5 +1,31 @@
 # 变更记录
 
+## v2.0.4（2026-12-17）颗粒级安全与一致性修复
+
+### 认证与白名单
+- 修复 IP 白名单免认证绕过：`/wifidog/auth` 不再接受仅凭 token 命中的 `wlip-*`，必须网关上报 IP 命中白名单且 token 与 IP 严格一致；`counters` 等后续阶段也不会被伪造 token 命中。
+- 修复 IP 白名单固定 token 被 24 小时有效期误踢：`token_expired` 同时豁免 `wl-` 与 `wlip-`。
+- 白名单（MAC/IP）删除后，固定 token 会话在 HTTP `auth`、`counter_v2`、`gwstats`、WS `counters` 与到期巡检中立即失效，不再被 counters 自动复活。
+- 修复“用户被删除后会话被当作白名单放行”：`_auth_counters`、WS `_process_counters`、到期巡检全部识别 `user_id>0` 但用户不存在并立即断网。
+- `_auth_counters` 补齐 `revoked` 校验；白名单设备被踢后 counters 不会自动复活，重新走一次 `stage=login` 认证即可恢复。
+- 重新激活白名单会话时清理 `revoked/stop_at` 并同步 MAC。
+
+### 门户与设备票据
+- 登录/密码登录返回 `need_buy` 时也下发 HttpOnly 设备票据，支付宝 OAuth 跳转套餐页同样补发，支付成功后 `/portal/api/device/auto` 可自动放行。
+- 自助换绑补全准入校验：禁用账号、黑名单 MAC、无套餐/超设备数直接拒绝，且校验在改绑前完成，不再先扣换绑次数；历史离线旧设备的踢线目标只入队完整 `(mac, ip, gw_id)`。
+
+### 后台与支付
+- 后台解绑/改绑设备：离线旧设备也会进入持久化踢线队列，移除必然失败的 `push_client_deny(mac,"","")` 空目标调用。
+- 踢线并拉黑时同 MAC 的其它 token 会话一并下线并加入踢线队列。
+- 网关保存时 secret 传空白不再清空已有密钥。
+- `/portal/api/buy` 先校验支付渠道再创建订单，避免留下垃圾待支付订单。
+- 微信支付回调按开通结果返回 SUCCESS/FAIL，开通失败会触发微信重试。
+
+### 其它
+- 短信验证码改用 `secrets.randbelow` 生成，避免可预测随机数。
+- 清理 worker 异常分支补 `rollback/close`，修复连接泄漏；清理离线会话时覆盖 `stop_at IS NULL` 的僵尸记录。
+- 新增 `tests/test_audit_fixes_20261217.py`（12 项回归），与 `tests.test_user_device_control` 合计 18/18 通过。
+
 ## v2.0.3（2026-11-23）用户与设备集中控制
 
 ### 用户额度
