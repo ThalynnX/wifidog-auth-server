@@ -168,16 +168,24 @@ async def auth(
         return "Auth: 0\n"
 
     # 0) IP 白名单（如有线网段 192.168.6.0/24）：login/counters/logout 全部直通
-    # 安全校验：token 携带的 IP 与请求 IP 都必须真实命中白名单，防止伪造 wlip-* token
-    wl_ip = ip if (ip and svc.is_ip_whitelisted(db, ip)) else None
-    if not wl_ip and (token or "").startswith("wlip-"):
-        cand = token[5:].replace("-", ".")
-        if svc.is_ip_whitelisted(db, cand):
-            wl_ip = cand
+    # 安全校验：网关上报的请求 IP 必须命中白名单；若带 wlip-* token，
+    # token 必须与网关上报 IP 生成的 token 完全一致，防止伪造 token 绕过免认证。
+    req_ip = (ip or "").strip()
+    wl_ip = req_ip if (req_ip and svc.is_ip_whitelisted(db, req_ip)) else None
+    if wl_ip and (token or "").startswith("wlip-"):
+        if not secrets.compare_digest((token or "").strip(), svc.ip_whitelist_token(wl_ip)):
+            wl_ip = None
+    if (token or "").startswith("wlip-") and not wl_ip:
+        # 携带 wlip 固定 token 但网关上报 IP 不命中白名单 / token 不匹配：直接拒绝，
+        # 不能落入后续 _auth_counters 等分支。
+        svc.write_log(db, "denied", "fail", gw_id=gw_id, mac=mac, ip=req_ip,
+                      reason="ip_whitelist_token_mismatch")
+        return "Auth: 0\n"
     if wl_ip:
         wtok = svc.ip_whitelist_token(wl_ip)
         if stage == "login":
-            svc.create_session_by_token(db, wtok, user_id=0, gw_id=gw_id, mac=mac, ip=wl_ip)
+            svc.create_session_by_token(db, wtok, user_id=0, gw_id=gw_id, mac=mac, ip=wl_ip,
+                                        reset_revoked=True)
         elif stage == "counters":
             s = svc.create_session_by_token(db, wtok, user_id=0, gw_id=gw_id, mac=mac, ip=wl_ip)
             svc.update_traffic(db, s, incoming, outgoing, None)
@@ -187,7 +195,7 @@ async def auth(
 
     # 1) MAC 白名单：放行并纳入会话管理（不再绕过计费/管理）
     if mac and svc.is_mac_whitelisted(db, mac) and stage == "login":
-        svc.create_whitelist_session(db, gw_id, mac, ip)
+        svc.create_whitelist_session(db, gw_id, mac, ip, reset_revoked=True)
         return "Auth: 1\n"
 
     if stage == "login":
@@ -239,11 +247,18 @@ def _v2_client_allowed(db, c: dict, gw_id: str) -> tuple[bool, object]:
 
     if ip and svc.is_ip_whitelisted(db, ip):
         wtok = svc.ip_whitelist_token(ip)
+        old = svc.get_session(db, wtok)
+        if old is not None and getattr(old, "revoked", False):
+            return False, None  # 管理员已踢线，需重新走一次 login 认证
         s = svc.create_session_by_token(db, wtok, user_id=0, gw_id=gw_id, mac=mac, ip=ip)
         svc.update_traffic(db, s, incoming, outgoing, None)
         return True, None
 
     if mac and svc.is_mac_whitelisted(db, mac):
+        wtok = f"wl-{mac.replace(':', '').replace('-', '')}"
+        old = svc.get_session(db, wtok)
+        if old is not None and getattr(old, "revoked", False):
+            return False, None  # 管理员已踢线，需重新走一次 login 认证
         svc.create_whitelist_session(db, gw_id, mac, ip)
         return True, None
 
@@ -369,17 +384,27 @@ def _auth_counters(db, token: str, mac: str, ip: str, incoming: int, outgoing: i
     sess = svc.get_session(db, token)
     if not sess or sess.status != 1:
         return "Auth: 0\n"
+    if getattr(sess, "revoked", False):
+        sess.status = 0
+        sess.stop_at = datetime.now()
+        db.commit()
+        return "Auth: 0\n"
     if svc.token_expired(sess):
         sess.status = 0
         sess.stop_at = datetime.now()
         db.commit()
         return "Auth: 0\n"
 
-    user = None
     if sess.user_id:
+        # 账号会话：用户被删除/禁用/套餐失效时一律断网。
         user = db.query(User).filter(User.id == sess.user_id).first()
-
-    if user:
+        if user is None:
+            sess.status = 0
+            sess.stop_at = datetime.now()
+            db.commit()
+            svc.write_log(db, "denied", "fail", user_id=sess.user_id, gw_id=gw_id, mac=mac,
+                          ip=ip, reason="user_not_found")
+            return "Auth: 0\n"
         ok, reason, sub = svc.check_access(db, user, exclude_session_id=sess.id)
         svc.update_traffic(db, sess, incoming, outgoing, sub)
         if ok and sub is not None and sub.status == 3:
@@ -388,11 +413,18 @@ def _auth_counters(db, token: str, mac: str, ip: str, incoming: int, outgoing: i
             sess.status = 0
             sess.stop_at = datetime.now()
             db.commit()
-            svc.write_log(db, "denied", "fail", user_id=sess.user_id, gw_id=gw_id, mac=mac,
-                          ip=ip, reason=reason)
+            svc.write_log(db, "denied", "fail", user_id=sess.user_id, phone=user.phone or "",
+                          gw_id=gw_id, mac=mac, ip=ip, reason=reason)
             return "Auth: 0\n"
     else:
-        # 白名单设备：只更新会话活跃时间与累计流量
+        # 白名单固定 token 会话：白名单被删除后立即失效，否则只更新流量。
+        if not svc.whitelist_session_valid(db, sess, mac, ip):
+            sess.status = 0
+            sess.stop_at = datetime.now()
+            db.commit()
+            svc.write_log(db, "denied", "fail", gw_id=gw_id, mac=mac, ip=ip,
+                          reason="whitelist_removed")
+            return "Auth: 0\n"
         svc.update_traffic(db, sess, incoming, outgoing, None)
     return "Auth: 1\n"
 
@@ -511,8 +543,12 @@ async def gwstats(request: Request, db: Session = Depends(get_db)):
             allowed = False
             deny_reason = "session_revoked"
         elif not sess.user_id:
-            # 白名单固定会话：没有账号，直接放行
-            allowed = True
+            # 白名单固定会话：没有账号，但白名单规则被删除后必须立即断网
+            if svc.whitelist_session_valid(db, sess, mac, ip or sess.ip or ""):
+                allowed = True
+            else:
+                allowed = False
+                deny_reason = "whitelist_removed"
         elif user is None:
             allowed = False
             deny_reason = "user_not_found"
