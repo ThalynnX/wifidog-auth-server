@@ -7,11 +7,11 @@ from typing import Optional, Tuple
 from sqlalchemy import and_, func, or_
 
 from .config import (
-    DEVICE_OFFLINE_TIMEOUT, FREE_TRIAL_TRAFFIC_MB, ONLINE_WINDOW_SECONDS, PORTAL_TOKEN_EXPIRE,
+    DEVICE_OFFLINE_TIMEOUT, ONLINE_WINDOW_SECONDS, PORTAL_TOKEN_EXPIRE,
     SESSION_IDLE_TIMEOUT,
 )
 from .models import (
-    AdminAudit, AuthLog, Device, IpWhitelist, KickTask, MacBlacklist, MacWhitelist,
+    AuthLog, Device, IpWhitelist, KickTask, MacBlacklist, MacWhitelist,
     Order, Plan, Session, Subscription, SubscriptionOrder, User,
 )
 from . import settings_store
@@ -193,18 +193,20 @@ def activate_subscription(db, user: User, plan: Plan, order_id: Optional[int] = 
 
 
 def sync_plan_subscriptions(db, plan: Plan) -> int:
-    """后台改套餐后，把限速/设备数/额度同步到该套餐所有生效订阅。"""
-    n = db.query(Subscription).filter(
+    """同步套餐控制参数；流量调整只改“剩余额度”，不能抹掉已用量。"""
+    rows = db.query(Subscription).filter(
         Subscription.plan_id == plan.id, Subscription.status == 1
-    ).update({
-        "plan_name": plan.name,
-        "speed_limit_up": plan.speed_limit_up or 0,
-        "speed_limit_down": plan.speed_limit_down or 0,
-        "device_limit": max(0, int(plan.device_limit or 0)),
-        "traffic_total_mb": plan.traffic_mb or 0,
-    }, synchronize_session=False)
+    ).all()
+    for sub in rows:
+        used = max(0.0, float(sub.traffic_used_mb or 0))
+        sub.plan_name = plan.name
+        sub.speed_limit_up = plan.speed_limit_up or 0
+        sub.speed_limit_down = plan.speed_limit_down or 0
+        sub.device_limit = max(0, int(plan.device_limit or 0))
+        new_quota = int(plan.traffic_mb or 0)
+        sub.traffic_total_mb = int(used + new_quota) if new_quota > 0 else 0
     db.commit()
-    return int(n or 0)
+    return len(rows)
 
 
 def get_active_subscription(db, user_id: int) -> Optional[Subscription]:
@@ -386,17 +388,18 @@ def get_session(db, token: str) -> Optional[Session]:
     return db.query(Session).filter(Session.token == token).first()
 
 
-def active_session_for_device(db, user_id: int, mac: str) -> Optional[Session]:
-    """同一用户、同一 MAC 当前仍在线的会话；用于自动识别时复用 token，避免每次刷新都新建会话。"""
+def active_session_for_device(db, user_id: int, mac: str, gw_id: str = "") -> Optional[Session]:
+    """仅复用同用户、同 MAC、同网关且未过期/撤销的在线票据。"""
     mac = (mac or "").lower()
     if not user_id or not mac:
         return None
-    sess = (
-        db.query(Session)
-        .filter(Session.user_id == user_id, Session.mac == mac, Session.status == 1)
-        .order_by(Session.last_update_at.desc(), Session.id.desc())
-        .first()
+    query = db.query(Session).filter(
+        Session.user_id == user_id, Session.mac == mac, Session.status == 1,
+        Session.revoked == False,  # noqa: E712
     )
+    if gw_id:
+        query = query.filter(Session.gw_id == gw_id)
+    sess = query.order_by(Session.last_update_at.desc(), Session.id.desc()).first()
     if sess and not token_expired(sess):
         return sess
     return None
@@ -843,6 +846,100 @@ def finish_kick_task(db, task_id: int, ok: bool, error: str = "") -> None:
     db.commit()
 
 
+def _order_duration(plan: Optional[Plan]):
+    if plan is None:
+        return None
+    if (plan.valid_days or 0) > 0:
+        return timedelta(days=int(plan.valid_days))
+    if (plan.duration_minutes or 0) > 0:
+        return timedelta(minutes=int(plan.duration_minutes))
+    return None
+
+
+def _rebuild_subscription_after_refund(db, sub: Subscription, refunded_order_id: int) -> bool:
+    """按未退款订单的支付时间重排续费链，而非简单停用整条订阅。
+
+    快照中的 granted_* 是每笔支付后的累计结果；重建时保留首笔订单之前的
+    手工/历史权益基线，以及真实已用流量，避免退早期订单后白留时长/流量。
+    """
+    links = db.query(SubscriptionOrder).filter(
+        SubscriptionOrder.subscription_id == sub.id,
+    ).order_by(SubscriptionOrder.id.asc()).all()
+    if not links:
+        return False
+
+    contributions = {}
+    orders = {}
+    plans = {}
+    for index, link in enumerate(links):
+        order = db.query(Order).filter(Order.id == link.order_id).first()
+        plan = db.query(Plan).filter(Plan.id == link.plan_id).first()
+        orders[link.id] = order
+        plans[link.id] = plan
+        previous = links[index - 1] if index else None
+        duration = _order_duration(plan)
+        if previous and link.granted_until and previous.granted_until:
+            duration = max(timedelta(0), link.granted_until - previous.granted_until)
+        elif duration is None and link.granted_until and previous is None and plan is None:
+            duration = max(timedelta(0), link.granted_until - sub.start_at)
+        traffic = int(plan.traffic_mb or 0) if plan else max(
+            0, int(link.granted_traffic_mb or 0) -
+            (int(previous.granted_traffic_mb or 0) if previous else 0))
+        contributions[link.id] = (duration, traffic)
+
+    first = links[0]
+    first_duration, first_traffic = contributions[first.id]
+    baseline_expire = None
+    if first.granted_until and first_duration is not None:
+        baseline_expire = first.granted_until - first_duration
+    baseline_traffic = max(0, int(first.granted_traffic_mb or 0) - first_traffic)
+    first_order = orders[first.id]
+    first_paid_at = ((first_order.paid_at if first_order else None)
+                     or first.created_at or sub.start_at)
+    baseline_has_time = bool(baseline_expire and baseline_expire > first_paid_at + timedelta(seconds=1))
+    baseline_has_traffic = baseline_traffic > 0
+
+    cursor = baseline_expire
+    traffic_total = baseline_traffic
+    permanent = False
+    remaining = []
+    for link in links:
+        order = orders[link.id]
+        if link.order_id == refunded_order_id or not order or order.status != 1:
+            continue
+        remaining.append(link)
+        paid_at = order.paid_at or link.created_at or sub.start_at
+        duration, traffic = contributions[link.id]
+        if duration is None:
+            permanent = True
+            cursor = None
+        elif not permanent:
+            if cursor is None or cursor <= paid_at:
+                cursor = paid_at + duration
+            else:
+                cursor = cursor + duration
+        traffic_total += traffic
+
+    sub.expire_at = None if permanent else cursor
+    sub.traffic_total_mb = max(0, int(traffic_total))
+    if remaining:
+        latest = remaining[-1]
+        sub.speed_limit_up = latest.granted_speed_up or 0
+        sub.speed_limit_down = latest.granted_speed_down or 0
+        sub.device_limit = latest.granted_device_limit or 0
+
+    now = datetime.now()
+    if not remaining and not baseline_has_time and not baseline_has_traffic:
+        sub.status = 0
+    elif sub.expire_at and sub.expire_at <= now:
+        sub.status = 2
+    elif sub.traffic_total_mb > 0 and (sub.traffic_used_mb or 0) >= sub.traffic_total_mb:
+        sub.status = 3
+    else:
+        sub.status = 1
+    return True
+
+
 def refund_order(db, order: Order, reason: str = "", channel_refunded: bool = False):
     """退款/退单：按订单权益账本回滚，并保证断网目标进入重试队列。"""
     if order.status == 3:
@@ -860,43 +957,10 @@ def refund_order(db, order: Order, reason: str = "", channel_refunded: bool = Fa
     ).order_by(SubscriptionOrder.id.asc()).all()
     for link in links:
         sub = db.query(Subscription).filter(Subscription.id == link.subscription_id).first()
-        if not sub:
+        if not sub or sub.id in touched_sub_ids:
             continue
         touched_sub_ids.add(sub.id)
-        later_active = False
-        for later in db.query(SubscriptionOrder).filter(
-            SubscriptionOrder.subscription_id == sub.id,
-            SubscriptionOrder.id > link.id,
-        ).order_by(SubscriptionOrder.id.asc()).all():
-            later_order = db.query(Order).filter(Order.id == later.order_id).first()
-            if later_order and later_order.status == 1:
-                later_active = True
-                break
-        if later_active:
-            # 后面还有未退款的续费订单：不能把整条订阅停掉。
-            continue
-        prev = db.query(SubscriptionOrder).filter(
-            SubscriptionOrder.subscription_id == sub.id,
-            SubscriptionOrder.id < link.id,
-        ).order_by(SubscriptionOrder.id.desc()).first()
-        if prev:
-            prev_order = db.query(Order).filter(Order.id == prev.order_id).first()
-            if prev_order and prev_order.status == 1:
-                sub.expire_at = prev.granted_until
-                sub.traffic_total_mb = prev.granted_traffic_mb or 0
-                sub.speed_limit_up = prev.granted_speed_up or 0
-                sub.speed_limit_down = prev.granted_speed_down or 0
-                sub.device_limit = prev.granted_device_limit or 0
-                if sub.expire_at and sub.expire_at <= datetime.now():
-                    sub.status = 2
-                elif sub.traffic_total_mb > 0 and (sub.traffic_used_mb or 0) >= sub.traffic_total_mb:
-                    sub.status = 3
-                else:
-                    sub.status = 1
-                stopped += 1
-                continue
-        if sub.status == 1:
-            sub.status = 0
+        if _rebuild_subscription_after_refund(db, sub, order.id):
             stopped += 1
 
     # 兼容历史订单：没有 SubscriptionOrder 账本时仍按 Subscription.order_id 停用。

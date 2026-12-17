@@ -17,7 +17,6 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .. import alipay, netutil, realtime, redis_bus as ws_bus, services_auth as svc
@@ -41,6 +40,18 @@ def _client_ip(request: Request) -> str:
 
 def _valid_gw_id(gw_id: str) -> bool:
     return bool(gw_id) and bool(_GW_ID_RE.match(gw_id))
+
+
+def session_binding_error(sess, mac: str = "", gw_id: str = "") -> str:
+    """上网票据与首次签发的终端/网关绑定，禁止跨 MAC 或跨网关重放。"""
+    mac = (mac or "").strip().lower()
+    bound_mac = (getattr(sess, "mac", "") or "").strip().lower()
+    bound_gw = (getattr(sess, "gw_id", "") or "").strip()
+    if mac and bound_mac and mac != bound_mac:
+        return "session_mac_mismatch"
+    if gw_id and bound_gw and gw_id != bound_gw:
+        return "session_gateway_mismatch"
+    return ""
 
 
 # ------------------------------------------------------------------ 心跳
@@ -350,6 +361,14 @@ def _auth_login(db, token: str, mac: str, ip: str, gw_id: str) -> str:
         svc.write_log(db, "login", "fail", user_id=sess.user_id, gw_id=gw_id, mac=mac,
                       ip=ip, reason="session revoked")
         return "Auth: 0\n"
+    binding_error = session_binding_error(sess, mac, gw_id)
+    if binding_error:
+        sess.status = 0
+        sess.stop_at = datetime.now()
+        db.commit()
+        svc.write_log(db, "login", "fail", user_id=sess.user_id, gw_id=gw_id, mac=mac,
+                      ip=ip, reason=binding_error)
+        return "Auth: 0\n"
 
     # 2) token 有效期：过期会话不可再激活（P1-6）
     if sess.status != 1 and svc.token_expired(sess):
@@ -383,6 +402,14 @@ def _auth_counters(db, token: str, mac: str, ip: str, incoming: int, outgoing: i
         return "Auth: 0\n"
     sess = svc.get_session(db, token)
     if not sess or sess.status != 1:
+        return "Auth: 0\n"
+    binding_error = session_binding_error(sess, mac, gw_id)
+    if binding_error:
+        sess.status = 0
+        sess.stop_at = datetime.now()
+        db.commit()
+        svc.write_log(db, "denied", "fail", user_id=sess.user_id, gw_id=gw_id,
+                      mac=mac, ip=ip, reason=binding_error)
         return "Auth: 0\n"
     if getattr(sess, "revoked", False):
         sess.status = 0
@@ -756,7 +783,7 @@ async def push_op(payload: dict, target_gw_id: str = "") -> int:
     published = await ws_bus.publish_command(payload)
     if local_sent:
         return local_sent
-    if published and ws_bus.global_conn_count() > 0:
+    if published and ws_bus.gateway_conn_count(target) > 0:
         return 1
     logger.info("WS 下发 %s -> gw=%s 0 个连接（无网关在线）", payload.get("op"), target)
     return 0
