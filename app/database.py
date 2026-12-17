@@ -1,7 +1,7 @@
 """数据库引擎与会话管理。"""
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
-from .config import DB_URL, DB_ECHO, LOG_DIR
+from .config import DB_URL, DB_ECHO
 
 _is_sqlite = DB_URL.startswith("sqlite")
 
@@ -39,8 +39,6 @@ def get_db():
 
 def _migrate():
     """轻量列迁移（幂等）：为已有库补齐后加的字段。"""
-    from sqlalchemy import text
-
     wanted = {
         "sms_codes": {"attempts": "INTEGER NOT NULL DEFAULT 0"},
         "users": {
@@ -81,8 +79,8 @@ def _migrate():
                     existing = {r[1] for r in rows}
                 else:
                     rows = conn.exec_driver_sql(
-                        f"SELECT COLUMN_NAME FROM information_schema.columns "
-                        f"WHERE TABLE_NAME=:t", {"t": table},
+                        "SELECT COLUMN_NAME FROM information_schema.columns "
+                        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:t", {"t": table},
                     ).fetchall()
                     existing = {r[0] for r in rows}
                 for col, ddl in cols.items():
@@ -115,7 +113,7 @@ def _migrate():
 
 def init_db():
     """建表 + 迁移（幂等）。"""
-    from . import models  # noqa: F401  确保模型被注册
+    from . import models
 
-    Base.metadata.create_all(bind=engine)
+    models.Base.metadata.create_all(bind=engine)
     _migrate()

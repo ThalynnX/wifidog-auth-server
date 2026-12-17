@@ -205,6 +205,25 @@ def global_conn_count() -> int:
         return 0
 
 
+def gateway_conn_count(gw_id: str) -> int:
+    """目标网关的有效连接数；不能用其它网关的全局在线数冒充目标可达。"""
+    target = (gw_id or "").strip()
+    if not target:
+        return 0
+    try:
+        c = _sync()
+        c.zremrangebyscore(KEY_CONNS, "-inf", time.time() - CONN_TTL)
+        conn_ids = c.zrange(KEY_CONNS, 0, -1)
+        if not conn_ids:
+            return 0
+        pipe = c.pipeline()
+        for conn_id in conn_ids:
+            pipe.hget(f"wifidog:ws:meta:{conn_id}", "gw_id")
+        return sum(1 for value in pipe.execute() if (value or "") == target)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def redis_ok() -> bool:
     try:
         return bool(_sync().ping())

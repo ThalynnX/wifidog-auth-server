@@ -3,6 +3,8 @@ from pathlib import Path
 
 from fastapi.templating import Jinja2Templates
 
+from . import __version__
+
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
@@ -44,6 +46,7 @@ def _bytes(b):
     return f"{b} B"
 
 
+templates.env.globals["app_version"] = __version__
 templates.env.filters["minute"] = _minute
 templates.env.filters["mb"] = _mb
 templates.env.filters["money"] = _money

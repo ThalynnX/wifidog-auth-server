@@ -36,8 +36,13 @@ jobs:
               assert c.get('/admin/login').status_code == 200
           print('smoke ok')
           PY
-      - name: User/device control tests
+      - name: Unit and coordination regressions
         env:
-          WIFIDOG_DB_URL: sqlite:////tmp/ci-user-control.db
           WIFIDOG_RUN_MODE: test
-        run: python -m unittest tests.test_user_device_control -v
+        run: |
+          for test_module in \
+            tests.test_user_device_control \
+            tests.test_audit_fixes_20261217 \
+            tests.test_coordination_audit_20261217; do
+            python -m unittest "$test_module" -v
+          done

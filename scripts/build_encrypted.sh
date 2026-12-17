@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 全量编译交付构建（Nuitka onedir）。
 #
-# 产物目录默认: dist/encrypted/wifidog-server-v2.0.3-linux-x86_64/
+# 产物目录默认: dist/encrypted/wifidog-server-v${WIFIDOG_VERSION:-app.__version__}-linux-x86_64/
 # 产物内是编译后的二进制 + 运行数据，不包含 app/ 下的 .py 源码。
 #
 # 构建机必须与目标机同架构、同 glibc 或更老；推荐使用目标机的 Python 3.11。
@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-VERSION="${WIFIDOG_VERSION:-2.0.3}"
+VERSION="${WIFIDOG_VERSION:-$("$PYTHON_BIN" -c 'from app import __version__; print(__version__)')}"
 NAME="wifidog-server-${VERSION}-linux-x86_64"
 OUT_ROOT="${OUT_ROOT:-$ROOT/dist/encrypted}"
 BUILD_ROOT="$OUT_ROOT/$NAME"
