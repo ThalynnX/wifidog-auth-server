@@ -244,7 +244,10 @@ async def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
 
     ok, reason, _sub = svc.check_access(db, user, exclude_mac=(data.mac or ""))
     if not ok:
-        return JSONResponse({"ok": False, "msg": reason, "need_buy": True, "phone": phone})
+        # 手机号 + 设备已通过验证码校验：即使还没套餐，也签发设备票据，
+        # 这样支付成功后支付成功页的 /api/device/auto 才能自动放行。
+        return _device_json({"ok": False, "msg": reason, "need_buy": True, "phone": phone},
+                            user.id, data.mac)
 
     sess = svc.active_session_for_device(db, user.id, data.mac)
     token = sess.token if sess else issue_token(db, user.id, data.gw_id, data.mac)
@@ -288,13 +291,25 @@ async def device_rebind(data: RebindIn, request: Request, db: Session = Depends(
         return JSONResponse({"ok": False, "msg": "操作已超时，请重新获取验证码登录"})
     uid, phone, tok_mac = info
     user = db.query(User).filter(User.id == uid).first()
-    if not user:
-        return JSONResponse({"ok": False, "msg": "账号不存在，请重新登录"})
+    if not user or user.status != 1:
+        return JSONResponse({"ok": False, "msg": "账号不存在或已被禁用，请重新登录"})
     if data.gw_id and not svc.gateway_active(db, data.gw_id):
         return JSONResponse({"ok": False, "msg": "网关未登记或已停用，请联系管理员"})
 
     old_mac = device_auth.get_bound_mac(user)
     effective_mac = device_auth.normalize_mac(data.mac or tok_mac)
+    if not effective_mac:
+        return JSONResponse({"ok": False, "msg": "未获取到当前设备的 MAC，请重新连接 WiFi 后再试"})
+    if svc.is_mac_blacklisted(db, effective_mac):
+        svc.write_log(db, "login", "fail", user_id=user.id, phone=phone or "",
+                      gw_id=data.gw_id, mac=effective_mac, reason="mac_blacklisted")
+        return JSONResponse({"ok": False, "msg": "该设备已被禁止上网，请联系管理员"})
+    # 换绑前先做完整准入校验（在线设备数按“换掉旧设备后”的口径计算），
+    # 避免校验失败却已经改绑并扣掉换绑次数。
+    ok_acc, reason_acc, sub = svc.check_access(
+        db, user, exclude_mac=(old_mac or effective_mac))
+    if not ok_acc:
+        return JSONResponse({"ok": False, "msg": reason_acc, "need_buy": "套餐" in reason_acc})
     ok, msg = device_auth.rebind(db, user, effective_mac)
     if not ok:
         return JSONResponse({"ok": False, "msg": msg, "need_buy": "套餐" in msg})
@@ -303,7 +318,8 @@ async def device_rebind(data: RebindIn, request: Request, db: Session = Depends(
     if old_mac and old_mac != effective_mac:
         targets = []
         for x in db.query(Sess).filter(Sess.user_id == user.id, Sess.mac == old_mac).all():
-            targets.append((x.mac, x.ip, x.gw_id))
+            if x.mac and x.gw_id:
+                targets.append((x.mac, x.ip, x.gw_id))
             x.status = 0
             x.stop_at = datetime.now()
             x.revoked = True
@@ -312,7 +328,6 @@ async def device_rebind(data: RebindIn, request: Request, db: Session = Depends(
 
     token = issue_token(db, user.id, data.gw_id, effective_mac)
     ip = data.ip or _ip(request)
-    sub = svc.get_active_subscription(db, user.id)
     sent = 0
     try:
         sent = await push_client_allow(
@@ -405,19 +420,21 @@ async def password_login(data: PwdLoginIn, request: Request, db: Session = Depen
 
     if data.gw_id and not svc.gateway_active(db, data.gw_id):
         return JSONResponse({"ok": False, "msg": "网关未登记或已停用，请联系管理员"})
+    mac = device_auth.normalize_mac(data.mac)
+    if not mac:
+        return JSONResponse({"ok": False, "msg": "未获取到当前设备的 MAC，请重新连接 WiFi 后再试"})
     user = db.query(User).filter(User.username == data.username, User.status == 1).first()
     if not user or not user.password_hash or not verify_password(data.password, user.password_hash):
         return JSONResponse({"ok": False, "msg": "账号或密码错误"})
-    if data.mac and svc.is_mac_blacklisted(db, data.mac):
+    if svc.is_mac_blacklisted(db, mac):
         return JSONResponse({"ok": False, "msg": "该设备已被禁止上网，请联系管理员"})
-    dev_ok, dev_code, dev_msg = device_auth.check_device(db, user, data.mac)
+    dev_ok, dev_code, dev_msg = device_auth.check_device(db, user, mac)
     if not dev_ok:
         return JSONResponse({"ok": False, "msg": dev_msg, "need_device": True,
-                             "change_token": device_auth.issue_change_token(user.id, user.phone or "", data.mac)})
-    mac = device_auth.normalize_mac(data.mac)
+                             "change_token": device_auth.issue_change_token(user.id, user.phone or "", mac)})
     ok, reason, sub = svc.check_access(db, user, exclude_mac=mac)
     if not ok:
-        return JSONResponse({"ok": False, "msg": reason, "need_buy": True})
+        return _device_json({"ok": False, "msg": reason, "need_buy": True}, user.id, mac)
     token = issue_token(db, user.id, data.gw_id, mac)
     sent = 0
     try:
@@ -528,16 +545,14 @@ def buy(data: BuyIn, request: Request, db: Session = Depends(get_db)):
     if user is None or user.status != 1:
         return JSONResponse({"ok": False, "msg": "账号已被禁用或不存在"})
 
-    order = svc.create_order(db, user, plan)
-
-    # 关键：支付渠道由服务端决定，客户端无法指定 mock（P0-2）
+    # 关键：支付渠道由服务端决定，客户端无法指定 mock（P0-2）。
+    # 先确认渠道可用再创建订单，避免未配置支付时留下大量垃圾待支付订单。
     pay_type = settings_store.pay_provider(db)
-    if not pay_type:
+    if not pay_type or (pay_type == "mock" and not settings_store.is_test_mode(db)):
         return JSONResponse({"ok": False, "msg": "支付渠道未配置，请联系管理员"})
+    order = svc.create_order(db, user, plan)
     order.pay_type = pay_type
     db.commit()
-    if pay_type == "mock" and not settings_store.is_test_mode(db):
-        return JSONResponse({"ok": False, "msg": "支付渠道未配置，请联系管理员"})
 
     # 同步返回只带一次性签名的订单票据，避免把上网 token 暴露给支付宝
     return_url = ALIPAY_RETURN_URL
@@ -740,7 +755,13 @@ async def wechat_notify(request: Request, db: Session = Depends(get_db)):
     if plain.get("trade_state") != "SUCCESS":
         return JSONResponse({"code": "SUCCESS", "message": "ignored"})
 
-    _finish_paid_order(db, order, "wechat", plain.get("transaction_id", ""))
+    if order.status == 3:
+        # 已退款订单重复通知：幂等应答，避免微信持续重试
+        return JSONResponse({"code": "SUCCESS", "message": "OK"})
+    result = _finish_paid_order(db, order, "wechat", plain.get("transaction_id", ""))
+    if result != "success":
+        # 开通失败必须应答 FAIL，让微信支付按策略重试（与支付宝回调一致）
+        return JSONResponse({"code": "FAIL", "message": "activate failed"}, status_code=500)
     return JSONResponse({"code": "SUCCESS", "message": "OK"})
 
 
